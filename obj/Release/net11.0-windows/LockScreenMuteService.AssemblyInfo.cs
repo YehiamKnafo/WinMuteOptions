@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("LockScreenMuteService")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+1e7eca33125c0d78578f461162d358c1eaba5c74")]
 [assembly: System.Reflection.AssemblyProductAttribute("LockScreenMuteService")]
 [assembly: System.Reflection.AssemblyTitleAttribute("LockScreenMuteService")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

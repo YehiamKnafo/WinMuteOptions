@@ -9,59 +9,116 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
     private readonly string _overlayExePath = @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
     private Process? _winlogonOverlay;
     private Process? _defaultOverlay;
+    private uint? _activeOverlaySessionId;
+    private readonly MuteIpcServer _ipcServer = new();
+
+    private bool TryReadCurrentEndpointMuteState(MMDeviceEnumerator enumerator, out bool isMuted)
+    {
+        try
+        {
+            using MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            isMuted = device.AudioEndpointVolume.Mute;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "unable to query default audio endpoint mute state");
+            isMuted = false;
+            return false;
+        }
+    }
+
+    private static bool IsSessionLocked(uint activeSessionId)
+    {
+        Process[] processes = Process.GetProcessesByName("LogonUI");
+        try
+        {
+            foreach (Process process in processes)
+            {
+                try
+                {
+                    if ((uint)process.SessionId == activeSessionId)
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    // Process may have exited between enumeration and inspection
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            foreach (Process process in processes)
+            {
+                process.Dispose();
+            }
+        }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var enumerator = new MMDeviceEnumerator();
         try
         {
-            
+            bool? lastMuted = null;
+            if (TryReadCurrentEndpointMuteState(enumerator, out bool initialMuted))
+            {
+                lastMuted = initialMuted;
+                _ipcServer.SetInitialMuteState(initialMuted);
+            }
+
+            _ = _ipcServer.RunAsync(stoppingToken);
+
             while (!stoppingToken.IsCancellationRequested)
             {
-                if (logger.IsEnabled(LogLevel.Information))
+                bool isMuted;
+                if (TryReadCurrentEndpointMuteState(enumerator, out bool queriedMuted))
                 {
-                    logger.LogInformation("Worker running at: {time}", DateTimeOffset.Now);
+                    isMuted = queriedMuted;
+                    if (lastMuted != isMuted)
+                    {
+                        lastMuted = isMuted;
+                        if (logger.IsEnabled(LogLevel.Information))
+                        {
+                            logger.LogInformation("Mute state changed to {isMuted} at {time}", isMuted, DateTimeOffset.Now);
+                        }
+                        _ipcServer.BroadcastMuteState(isMuted);
+                    }
                 }
-                bool isMuted = false;
-                try
+                else
                 {
-                    using MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                    isMuted = device.AudioEndpointVolume.Mute;
-                }   
-                catch(Exception ex)
-                {
-                    logger.LogWarning(ex, "unable to query default audio endpoint mute state");
+                    isMuted = lastMuted ?? false;
                 }
+
                 uint activeSessionId = NativeMethods.WTSGetActiveConsoleSessionId();
                 bool hasActiveSession = activeSessionId != 0xFFFFFFFF;
-                // LogonUI.exe runs only when the screen is locked / on the credential screen.
-                bool isScreenLocked = Process.GetProcessesByName("LogonUI").Length > 0;
-                string wlStatus = _winlogonOverlay is { HasExited: false } ? "running" : "stopped";
-                string dfStatus = _defaultOverlay is { HasExited: false } ? "running" : "stopped";
-                try { Directory.CreateDirectory(@"C:\ProgramData\LockScreenMute"); File.AppendAllText(@"C:\ProgramData\LockScreenMute\trace.log", $"{DateTime.Now:HH:mm:ss} muted={isMuted} session={activeSessionId} locked={isScreenLocked} winlogon={wlStatus} default={dfStatus}{Environment.NewLine}"); } catch { }
+                // LogonUI.exe runs in the session only when the screen is locked / on the credential screen.
+                bool isScreenLocked = hasActiveSession && IsSessionLocked(activeSessionId);
 
-
-                if (isMuted && hasActiveSession)
+                if (hasActiveSession && isScreenLocked)
                 {
-                 
-                    // Show on Default desktop only while locked (LockApp.exe wallpaper view).
-                    // Don't show on the normal desktop — the system tray already has a mute icon.
-                    if (isScreenLocked)
+                    if (_activeOverlaySessionId.HasValue && _activeOverlaySessionId.Value != activeSessionId)
                     {
-                        EnsureOverlayRunning(activeSessionId, @"winsta0\Winlogon", ref _winlogonOverlay);
-                        EnsureOverlayRunning(activeSessionId, @"winsta0\Default", ref _defaultOverlay);
-                    }
-                    else
-                    {
-                        StopOverlay(ref _defaultOverlay);
                         StopOverlay(ref _winlogonOverlay);
+                        StopOverlay(ref _defaultOverlay);
                     }
+
+                    _activeOverlaySessionId = activeSessionId;
+                    EnsureOverlayRunning(activeSessionId, @"winsta0\Winlogon", ref _winlogonOverlay, isMuted);
+                    EnsureOverlayRunning(activeSessionId, @"winsta0\Default", ref _defaultOverlay, isMuted);
                 }
                 else
                 {
                     StopOverlay(ref _winlogonOverlay);
                     StopOverlay(ref _defaultOverlay);
+                    _activeOverlaySessionId = null;
                 }
-                await Task.Delay(1000, stoppingToken);
+
+                await Task.Delay(50, stoppingToken);
             }
         }
         finally
@@ -69,6 +126,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             StopOverlay(ref _winlogonOverlay);
             StopOverlay(ref _defaultOverlay);
             enumerator.Dispose();
+            _ipcServer.Dispose();
         }
     }
       private void StopOverlay(ref Process? overlay)
@@ -88,7 +146,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
         overlay?.Dispose();
         overlay = null;
     }
-     private void EnsureOverlayRunning(uint sessionId, string desktop, ref Process? overlay)
+     private void EnsureOverlayRunning(uint sessionId, string desktop, ref Process? overlay, bool isMuted)
     {
         bool isDefaultDesktop = string.Equals(desktop, @"winsta0\Default", StringComparison.OrdinalIgnoreCase);
         IntPtr baseToken;
@@ -96,6 +154,9 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
         {
             return;
         }
+
+        overlay?.Dispose();
+        overlay = null;
 
         if (!File.Exists(_overlayExePath))
         {
@@ -186,11 +247,12 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             string workingDir = Path.GetDirectoryName(_overlayExePath) ?? @"C:\Program Files\LockScreenMute";
             uint flags = NativeMethods.CREATE_UNICODE_ENVIRONMENT
                        | NativeMethods.CREATE_NO_WINDOW;
-
+            string flag = isMuted ? "--muted" : "--unmuted";
+            string commandLine = $"\"{_overlayExePath}\" {flag}";
             bool created = NativeMethods.CreateProcessAsUser(
                 primaryToken,
                 _overlayExePath,
-                null,
+                commandLine,
                 IntPtr.Zero,
                 IntPtr.Zero,
                 false,
@@ -219,7 +281,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
         {
             if (envBlock != IntPtr.Zero) NativeMethods.DestroyEnvironmentBlock(envBlock);
             if (primaryToken != IntPtr.Zero) NativeMethods.CloseHandle(primaryToken);
-            NativeMethods.CloseHandle(baseToken);
+            if (baseToken != IntPtr.Zero) NativeMethods.CloseHandle(baseToken);
         }
     }
        private static partial class NativeMethods

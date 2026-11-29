@@ -96,3 +96,4 @@ E:\computerScience\C#\LockScreenMuteProject\LockScreenMuteService\obj\Release\ne
 E:\computerScience\C#\LockScreenMuteProject\LockScreenMuteService\obj\Release\net11.0-windows\LockScreenMuteService.pdb
 E:\computerScience\C#\LockScreenMuteProject\LockScreenMuteService\obj\Release\net11.0-windows\LockScreenMuteService.genruntimeconfig.cache
 E:\computerScience\C#\LockScreenMuteProject\LockScreenMuteService\obj\Release\net11.0-windows\ref\LockScreenMuteService.dll
+E:\computerScience\C#\LockScreenMuteProject\LockScreenMuteService\obj\Release\net11.0-windows\LockScreenMuteService.sourcelink.json
