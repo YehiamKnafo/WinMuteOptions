@@ -1,0 +1,359 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using NAudio.CoreAudioApi;
+namespace LockScreenMuteService;
+
+public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
+{
+    private readonly string _overlayExePath = @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
+    private Process? _winlogonOverlay;
+    private Process? _defaultOverlay;
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var enumerator = new MMDeviceEnumerator();
+        try
+        {
+            
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Information))
+                {
+                    logger.LogInformation("Worker running at: {time}", DateTimeOffset.Now);
+                }
+                bool isMuted = false;
+                try
+                {
+                    using MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                    isMuted = device.AudioEndpointVolume.Mute;
+                }   
+                catch(Exception ex)
+                {
+                    logger.LogWarning(ex, "unable to query default audio endpoint mute state");
+                }
+                uint activeSessionId = NativeMethods.WTSGetActiveConsoleSessionId();
+                bool hasActiveSession = activeSessionId != 0xFFFFFFFF;
+                // LogonUI.exe runs only when the screen is locked / on the credential screen.
+                bool isScreenLocked = Process.GetProcessesByName("LogonUI").Length > 0;
+                string wlStatus = _winlogonOverlay is { HasExited: false } ? "running" : "stopped";
+                string dfStatus = _defaultOverlay is { HasExited: false } ? "running" : "stopped";
+                try { Directory.CreateDirectory(@"C:\ProgramData\LockScreenMute"); File.AppendAllText(@"C:\ProgramData\LockScreenMute\trace.log", $"{DateTime.Now:HH:mm:ss} muted={isMuted} session={activeSessionId} locked={isScreenLocked} winlogon={wlStatus} default={dfStatus}{Environment.NewLine}"); } catch { }
+
+
+                if (isMuted && hasActiveSession)
+                {
+                 
+                    // Show on Default desktop only while locked (LockApp.exe wallpaper view).
+                    // Don't show on the normal desktop — the system tray already has a mute icon.
+                    if (isScreenLocked)
+                    {
+                        EnsureOverlayRunning(activeSessionId, @"winsta0\Winlogon", ref _winlogonOverlay);
+                        EnsureOverlayRunning(activeSessionId, @"winsta0\Default", ref _defaultOverlay);
+                    }
+                    else
+                    {
+                        StopOverlay(ref _defaultOverlay);
+                        StopOverlay(ref _winlogonOverlay);
+                    }
+                }
+                else
+                {
+                    StopOverlay(ref _winlogonOverlay);
+                    StopOverlay(ref _defaultOverlay);
+                }
+                await Task.Delay(1000, stoppingToken);
+            }
+        }
+        finally
+        {
+            StopOverlay(ref _winlogonOverlay);
+            StopOverlay(ref _defaultOverlay);
+            enumerator.Dispose();
+        }
+    }
+      private void StopOverlay(ref Process? overlay)
+    {
+        if (overlay is { HasExited: false })
+        {
+            try
+            {
+                overlay.Kill(entireProcessTree: true);
+                overlay.WaitForExit(1000);
+            }
+            catch
+            {
+                // Ignore if already exited
+            }
+        }
+        overlay?.Dispose();
+        overlay = null;
+    }
+     private void EnsureOverlayRunning(uint sessionId, string desktop, ref Process? overlay)
+    {
+        bool isDefaultDesktop = string.Equals(desktop, @"winsta0\Default", StringComparison.OrdinalIgnoreCase);
+        IntPtr baseToken;
+        if (overlay is { HasExited: false })
+        {
+            return;
+        }
+
+        if (!File.Exists(_overlayExePath))
+        {
+            logger.LogWarning("Overlay executable not found at {Path}", _overlayExePath);
+            return;
+        }
+
+        // Use the service's own SYSTEM token (not a user token).
+        // The Winlogon desktop has a SYSTEM-only DACL, so user tokens cannot
+        // create windows there. This also works pre-logon when no user exists.
+        if (isDefaultDesktop)
+            {
+                if (!NativeMethods.WTSQueryUserToken(sessionId, out baseToken) || baseToken == IntPtr.Zero)
+                {
+                    logger.LogDebug("WTSQueryUserToken unavailable for session {SessionId} (normal before logon).",
+                    sessionId);
+                    return;
+                }
+            }
+        else
+        {
+            
+            if (!NativeMethods.OpenProcessToken(
+                    NativeMethods.GetCurrentProcess(),
+                    NativeMethods.TOKEN_DUPLICATE | NativeMethods.TOKEN_QUERY |
+                    NativeMethods.TOKEN_ASSIGN_PRIMARY | NativeMethods.TOKEN_ADJUST_SESSIONID,
+                    out baseToken))
+            {
+                logger.LogWarning("OpenProcessToken failed: {Err}", Marshal.GetLastWin32Error());
+                return;
+            }
+        }
+
+        IntPtr primaryToken = IntPtr.Zero;
+        IntPtr envBlock = IntPtr.Zero;
+
+        try
+        {
+            var sa = new NativeMethods.SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<NativeMethods.SECURITY_ATTRIBUTES>() };
+            if (!NativeMethods.DuplicateTokenEx(
+                    baseToken,
+                    NativeMethods.MAXIMUM_ALLOWED,
+                    ref sa,
+                    NativeMethods.SECURITY_IMPERSONATION_LEVEL.SecurityImpersonation,
+                    NativeMethods.TOKEN_TYPE.TokenPrimary,
+                    out primaryToken))
+            {
+                logger.LogWarning("DuplicateTokenEx failed: {Err}", Marshal.GetLastWin32Error());
+                return;
+            }
+
+            // Point the duplicated token at the console session.
+            // winsta0 is per-session; the service lives in session 0 while the
+            // console (login screen / lock screen) is in a different session.
+            if (!NativeMethods.SetTokenInformation(
+                    primaryToken,
+                    NativeMethods.TOKEN_INFORMATION_CLASS.TokenSessionId,
+                    ref sessionId,
+                    sizeof(uint)))
+            {
+                logger.LogWarning("SetTokenInformation(TokenSessionId) failed: {Err}",
+                    Marshal.GetLastWin32Error());
+                return;
+            }
+               if (isDefaultDesktop)
+                {
+                    uint uiAccess = 1;
+                    if (!NativeMethods.SetTokenInformation(
+                            primaryToken,
+                            NativeMethods.TOKEN_INFORMATION_CLASS.TokenUIAccess,
+                            ref uiAccess,
+                            sizeof(uint)))
+                    {
+                        logger.LogWarning("SetTokenInformation(TokenUIAccess) failed: {Err}",
+                            Marshal.GetLastWin32Error());
+                        return;
+                    }
+                }
+
+            NativeMethods.CreateEnvironmentBlock(out envBlock, primaryToken, false);
+
+            var si = new NativeMethods.STARTUPINFO
+            {
+                cb = Marshal.SizeOf<NativeMethods.STARTUPINFO>(),
+                lpDesktop = desktop
+            };
+
+            string workingDir = Path.GetDirectoryName(_overlayExePath) ?? @"C:\Program Files\LockScreenMute";
+            uint flags = NativeMethods.CREATE_UNICODE_ENVIRONMENT
+                       | NativeMethods.CREATE_NO_WINDOW;
+
+            bool created = NativeMethods.CreateProcessAsUser(
+                primaryToken,
+                _overlayExePath,
+                null,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                false,
+                flags,
+                envBlock,
+                workingDir,
+                ref si,
+                out var pi);
+
+            if (!created)
+            {
+                logger.LogWarning("CreateProcessAsUser failed: {Err}", Marshal.GetLastWin32Error());
+                return;
+            }
+
+            logger.LogInformation("Overlay spawned on {Desktop}, PID {Pid}", desktop, pi.dwProcessId);
+
+            if (pi.hThread != IntPtr.Zero) NativeMethods.CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero)
+            {
+                overlay = Process.GetProcessById((int)pi.dwProcessId);
+                NativeMethods.CloseHandle(pi.hProcess);
+            }
+        }
+        finally
+        {
+            if (envBlock != IntPtr.Zero) NativeMethods.DestroyEnvironmentBlock(envBlock);
+            if (primaryToken != IntPtr.Zero) NativeMethods.CloseHandle(primaryToken);
+            NativeMethods.CloseHandle(baseToken);
+        }
+    }
+       private static partial class NativeMethods
+    {
+        internal const uint MAXIMUM_ALLOWED = 0x02000000;
+        internal const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+        internal const uint CREATE_NO_WINDOW = 0x08000000;
+        internal const uint TOKEN_DUPLICATE = 0x0002;
+        internal const uint TOKEN_QUERY = 0x0008;
+        internal const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
+        internal const uint TOKEN_ADJUST_SESSIONID = 0x0100;
+
+        internal enum TOKEN_INFORMATION_CLASS 
+        {
+             TokenSessionId = 12,
+             TokenUIAccess = 26 
+             
+        }
+
+        internal enum SECURITY_IMPERSONATION_LEVEL
+        {
+            SecurityAnonymous,
+            SecurityIdentification,
+            SecurityImpersonation,
+            SecurityDelegation
+        }
+
+        internal enum TOKEN_TYPE
+        {
+            TokenPrimary = 1,
+            TokenImpersonation
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct SECURITY_ATTRIBUTES
+        {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            public int bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        internal struct STARTUPINFO
+        {
+            public int cb;
+            public string? lpReserved;
+            public string? lpDesktop;
+            public string? lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public uint dwProcessId;
+            public uint dwThreadId;
+        }
+
+        [LibraryImport("kernel32.dll")]
+        internal static partial uint WTSGetActiveConsoleSessionId();
+        
+        [LibraryImport("wtsapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static partial bool WTSQueryUserToken(uint sessionId, out IntPtr phToken);
+
+        [LibraryImport("kernel32.dll")]
+        internal static partial IntPtr GetCurrentProcess();
+
+        [LibraryImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static partial bool OpenProcessToken(
+            IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+        [LibraryImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static partial bool SetTokenInformation(
+            IntPtr tokenHandle,
+            TOKEN_INFORMATION_CLASS tokenInformationClass,
+            ref uint tokenInformation,
+            int tokenInformationLength);
+
+        [LibraryImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static partial bool DuplicateTokenEx(
+            IntPtr hExistingToken,
+            uint dwDesiredAccess,
+            ref SECURITY_ATTRIBUTES lpTokenAttributes,
+            SECURITY_IMPERSONATION_LEVEL impersonationLevel,
+            TOKEN_TYPE tokenType,
+            out IntPtr phNewToken);
+
+        [DllImport("advapi32.dll", EntryPoint = "CreateProcessAsUserW", SetLastError = true, CharSet =CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool CreateProcessAsUser(
+            IntPtr hToken,
+            string? lpApplicationName,
+            string? lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string? lpCurrentDirectory,
+            ref STARTUPINFO lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [LibraryImport("userenv.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static partial bool CreateEnvironmentBlock(
+            out IntPtr lpEnvironment,
+            IntPtr hToken,
+            [MarshalAs(UnmanagedType.Bool)] bool bInherit);
+
+        [LibraryImport("userenv.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static partial bool DestroyEnvironmentBlock(IntPtr lpEnvironment);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static partial bool CloseHandle(IntPtr hObject);
+    }
+}
