@@ -1,0 +1,5 @@
+E:\computerScience\C#\LockScreenMuteProject\LockScreenMute\LockScreenMute\LockScreenMute.exe
+E:\computerScience\C#\LockScreenMuteProject\LockScreenMute\LockScreenMute\LockScreenMute.dll
+E:\computerScience\C#\LockScreenMuteProject\LockScreenMute\LockScreenMute\LockScreenMute.deps.json
+E:\computerScience\C#\LockScreenMuteProject\LockScreenMute\LockScreenMute\LockScreenMute.runtimeconfig.json
+E:\computerScience\C#\LockScreenMuteProject\LockScreenMute\LockScreenMute\LockScreenMute.pdb
