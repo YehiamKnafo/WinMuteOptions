@@ -12,3 +12,4 @@ Copy-Item -Path ".\LockScreenMute\*" -Destination "C:\Program Files\LockScreenMu
 # Stop-Process -Name "LockScreenMute" -Force -ErrorAction SilentlyContinue
 # Remove-Item ./publish -Recurse -Force -ErrorAction SilentlyContinue
 # Start-Process -FilePath "LockScreenMute.exe" -WorkingDirectory "C:\Program Files\LockScreenMute" 
+# Start-Process -FilePath "C:\Program Files\LockScreenMute\LockScreenMute.exe" -WorkingDirectory "C:\Program Files\LockScreenMute" -ArgumentList "--unmuted"

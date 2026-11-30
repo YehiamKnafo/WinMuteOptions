@@ -8,10 +8,35 @@ using System.Windows.Forms;
 Application.EnableVisualStyles();
 Application.SetCompatibleTextRenderingDefault(false);
 
-int iconSize = 60;
-int offsetY = 220;
+int iconSize = 40;
+//**for winlogon**
+// int offsetY = 501;
+// int offsetX = 720;
+//     *end*
+// **for default**
+// int offsetY = 514;
+// int offsetX = 860;
+//     *end*
+bool isWinlogon = args.Length > 1 &&
+string.Equals(args[1], "winlogon", StringComparison.OrdinalIgnoreCase);
+
+int offsetX;
+int offsetY;
+
+if (isWinlogon)
+{
+    offsetY = 501;
+    offsetX = 720;
+}
+else
+{
+    offsetY = 514;
+    offsetX = 860;
+}
+// int offsetY = 514;
+// int offsetX = 860;
 Rectangle screenBounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
-int posX = screenBounds.Left + (screenBounds.Width - iconSize) / 2;
+int posX = screenBounds.Left + ((screenBounds.Width - iconSize) / 2) - offsetX;
 int posY = screenBounds.Top + (int)((screenBounds.Height * 0.48) + offsetY);
 bool isMuted = args.Contains("--muted", StringComparer.OrdinalIgnoreCase);
 
@@ -190,7 +215,11 @@ protected override void Dispose(bool disposing)
             NativeMethods.SelectObject(memDc, oldBitmap);
             NativeMethods.DeleteObject(hBitmap);
             NativeMethods.DeleteDC(memDc);
-            NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+            int released = NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+            if (released == 0)
+            {
+                // Optional: log or handle failed DC release
+            }
         }
     }
 }
