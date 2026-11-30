@@ -108,8 +108,8 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                     }
 
                     _activeOverlaySessionId = activeSessionId;
-                    EnsureOverlayRunning(activeSessionId, @"winsta0\Winlogon", ref _winlogonOverlay, isMuted);
-                    EnsureOverlayRunning(activeSessionId, @"winsta0\Default", ref _defaultOverlay, isMuted);
+                    EnsureOverlayRunning(activeSessionId, @"winsta0\Winlogon", ref _winlogonOverlay, isMuted,"winlogon");
+                    EnsureOverlayRunning(activeSessionId, @"winsta0\Default", ref _defaultOverlay, isMuted, "desktop");
                 }
                 else
                 {
@@ -146,7 +146,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
         overlay?.Dispose();
         overlay = null;
     }
-     private void EnsureOverlayRunning(uint sessionId, string desktop, ref Process? overlay, bool isMuted)
+     private void EnsureOverlayRunning(uint sessionId, string desktop, ref Process? overlay, bool isMuted, string desktopState)
     {
         bool isDefaultDesktop = string.Equals(desktop, @"winsta0\Default", StringComparison.OrdinalIgnoreCase);
         IntPtr baseToken;
@@ -248,7 +248,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             uint flags = NativeMethods.CREATE_UNICODE_ENVIRONMENT
                        | NativeMethods.CREATE_NO_WINDOW;
             string flag = isMuted ? "--muted" : "--unmuted";
-            string commandLine = $"\"{_overlayExePath}\" {flag}";
+            string commandLine = $"\"{_overlayExePath}\" {flag} {desktopState}";
             bool created = NativeMethods.CreateProcessAsUser(
                 primaryToken,
                 _overlayExePath,

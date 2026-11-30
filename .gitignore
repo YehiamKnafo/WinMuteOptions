@@ -1,2 +1,3 @@
 /LockScreenMuteService
-*.ps1
+[Bb]in/
+[Oo]bj/
