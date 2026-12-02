@@ -115,18 +115,18 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                     }
                     if (_activeOverlaySessionId.HasValue && _activeOverlaySessionId.Value != activeSessionId)
                     {
-                        StopOverlay(ref _winlogonOverlay);
                         StopOverlay(ref _defaultOverlay);
+                        StopOverlay(ref _winlogonOverlay);
                     }
 
                     _activeOverlaySessionId = activeSessionId;
-                    EnsureOverlayRunning(activeSessionId, @"winsta0\Winlogon", ref _winlogonOverlay, isMuted,"winlogon");
                     EnsureOverlayRunning(activeSessionId, @"winsta0\Default", ref _defaultOverlay, isMuted, "desktop");
+                    EnsureOverlayRunning(activeSessionId, @"winsta0\Winlogon", ref _winlogonOverlay, isMuted,"winlogon");
                 }
                 else
                 {
-                    StopOverlay(ref _winlogonOverlay);
                     StopOverlay(ref _defaultOverlay);
+                    StopOverlay(ref _winlogonOverlay);
                     _activeOverlaySessionId = null;
                 }
                 wasScreenLocked = isScreenLocked;
@@ -135,8 +135,8 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
         }
         finally
         {
-            StopOverlay(ref _winlogonOverlay);
             StopOverlay(ref _defaultOverlay);
+            StopOverlay(ref _winlogonOverlay);
             enumerator?.Dispose();
             _ipcServer?.Dispose();
         }
