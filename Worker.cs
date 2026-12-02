@@ -72,7 +72,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             }
 
             _ = _ipcServer.RunAsync(stoppingToken);
-
+            bool wasScreenLocked = false;
             while (!stoppingToken.IsCancellationRequested)
             {
                 bool isMuted;
@@ -98,9 +98,21 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                 bool hasActiveSession = activeSessionId != 0xFFFFFFFF;
                 // LogonUI.exe runs in the session only when the screen is locked / on the credential screen.
                 bool isScreenLocked = hasActiveSession && IsSessionLocked(activeSessionId);
-
                 if (hasActiveSession && isScreenLocked)
                 {
+                    if (!wasScreenLocked)
+                    {
+                        try
+                        {
+                            using MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                            device.AudioEndpointVolume.Mute = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            
+                            logger.LogWarning(ex, "unable to mute default audio endpoint on lock");                        
+                        }
+                    }
                     if (_activeOverlaySessionId.HasValue && _activeOverlaySessionId.Value != activeSessionId)
                     {
                         StopOverlay(ref _winlogonOverlay);
@@ -117,7 +129,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                     StopOverlay(ref _defaultOverlay);
                     _activeOverlaySessionId = null;
                 }
-
+                wasScreenLocked = isScreenLocked;
                 await Task.Delay(50, stoppingToken);
             }
         }
@@ -125,8 +137,8 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
         {
             StopOverlay(ref _winlogonOverlay);
             StopOverlay(ref _defaultOverlay);
-            enumerator.Dispose();
-            _ipcServer.Dispose();
+            enumerator?.Dispose();
+            _ipcServer?.Dispose();
         }
     }
       private void StopOverlay(ref Process? overlay)
