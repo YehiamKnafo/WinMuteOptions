@@ -11,20 +11,63 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
     private Process? _defaultOverlay;
     private uint? _activeOverlaySessionId;
     private readonly MuteIpcServer _ipcServer = new();
-
-    private bool TryReadCurrentEndpointMuteState(MMDeviceEnumerator enumerator, out bool isMuted)
+    private readonly object _audioLock = new();
+    private MMDeviceEnumerator? _enumerator;
+    private Task ToggleDefaultEndpointMuteAsync()
+{
+    lock (_audioLock)
     {
+        if (_enumerator is null)
+            return Task.CompletedTask;
+
         try
         {
-            using MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            isMuted = device.AudioEndpointVolume.Mute;
-            return true;
+            using MMDevice device = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            device.AudioEndpointVolume.Mute = !device.AudioEndpointVolume.Mute;
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "unable to query default audio endpoint mute state");
-            isMuted = false;
-            return false;
+            logger.LogWarning(ex, "unable to toggle default audio endpoint mute state");
+        }
+    }
+
+    return Task.CompletedTask;
+}
+    
+
+    public void ToggleDefaultEndpointMute(MMDeviceEnumerator enumerator)
+{
+    lock (_audioLock)
+    {
+        try
+        {
+            enumerator ??= new MMDeviceEnumerator();
+            using MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            device.AudioEndpointVolume.Mute = !device.AudioEndpointVolume.Mute;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "unable to toggle default audio endpoint mute state");
+        }
+    }
+}
+    private bool TryReadCurrentEndpointMuteState(MMDeviceEnumerator enumerator, out bool isMuted)
+    {
+        lock (_audioLock)
+        {
+            
+            try
+            {
+                using MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                isMuted = device.AudioEndpointVolume.Mute;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "unable to query default audio endpoint mute state");
+                isMuted = false;
+                return false;
+            }
         }
     }
 
@@ -61,11 +104,13 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var enumerator = new MMDeviceEnumerator();
+        _enumerator = new MMDeviceEnumerator();
+        _ipcServer.OnToggleMuteRequested = ToggleDefaultEndpointMuteAsync;
+
         try
         {
             bool? lastMuted = null;
-            if (TryReadCurrentEndpointMuteState(enumerator, out bool initialMuted))
+            if (TryReadCurrentEndpointMuteState(_enumerator, out bool initialMuted))
             {
                 lastMuted = initialMuted;
                 _ipcServer.SetInitialMuteState(initialMuted);
@@ -76,7 +121,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             while (!stoppingToken.IsCancellationRequested)
             {
                 bool isMuted;
-                if (TryReadCurrentEndpointMuteState(enumerator, out bool queriedMuted))
+                if (TryReadCurrentEndpointMuteState(_enumerator, out bool queriedMuted))
                 {
                     isMuted = queriedMuted;
                     if (lastMuted != isMuted)
@@ -104,7 +149,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         try
                         {
-                            using MMDevice device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                            using MMDevice device = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
                             device.AudioEndpointVolume.Mute = true;
                         }
                         catch (Exception ex)
@@ -137,7 +182,8 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
         {
             StopOverlay(ref _defaultOverlay);
             StopOverlay(ref _winlogonOverlay);
-            enumerator?.Dispose();
+            _enumerator?.Dispose();
+            _enumerator = null;
             _ipcServer?.Dispose();
         }
     }

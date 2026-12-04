@@ -14,10 +14,11 @@ internal sealed class MuteIpcServer : IDisposable
     private readonly List<ClientConnection> _clients = new();
     private bool _currentMuted;
     private bool _disposed;
-
-    public MuteIpcServer(string pipeName = "LockScreenMuteIpc")
+    public Func<Task>? OnToggleMuteRequested { get; set; }
+    public MuteIpcServer(string pipeName = "LockScreenMuteIpc", Func<Task>? onToggleMuteRequested = null)
     {
         _pipeName = pipeName;
+        OnToggleMuteRequested = onToggleMuteRequested;
     }
 
     public void SetInitialMuteState(bool isMuted)
@@ -37,18 +38,18 @@ internal sealed class MuteIpcServer : IDisposable
             AccessControlType.Allow));
         pipeSecurity.AddAccessRule(new PipeAccessRule(
             new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-            PipeAccessRights.Read,
+            PipeAccessRights.ReadWrite,
             AccessControlType.Allow));
 
         while (!stoppingToken.IsCancellationRequested)
         {
             var server = NamedPipeServerStreamAcl.Create(
                 _pipeName,
-                PipeDirection.Out,
+                PipeDirection.InOut,
                 NamedPipeServerStream.MaxAllowedServerInstances,
                 PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous,
-                inBufferSize: 0,
+                inBufferSize: 256,
                 outBufferSize: 256,
                 pipeSecurity);
 
@@ -65,14 +66,12 @@ internal sealed class MuteIpcServer : IDisposable
                         break;
                     }
 
-                    client = new ClientConnection(server);
+                    client = new ClientConnection(server, () => OnToggleMuteRequested is { } handler ? handler() : Task.CompletedTask);
                     client.Enqueue(_currentMuted);
                     _clients.Add(client);
                 }
 
-                // Hand off writing to a dedicated per-client loop so the accept loop
-                // immediately creates the next listening pipe instance.
-                _ = RunClientWriterAsync(client, stoppingToken);
+                _ = RunClientAsync(client, stoppingToken);
             }
             catch (OperationCanceledException)
             {
@@ -101,11 +100,11 @@ internal sealed class MuteIpcServer : IDisposable
         }
     }
 
-    private async Task RunClientWriterAsync(ClientConnection client, CancellationToken stoppingToken)
+    private async Task RunClientAsync(ClientConnection client, CancellationToken stoppingToken)
     {
         try
         {
-            await client.RunWriterAsync(stoppingToken);
+            await client.RunAsync(stoppingToken);
         }
         catch
         {
@@ -144,15 +143,17 @@ internal sealed class MuteIpcServer : IDisposable
     {
         private readonly NamedPipeServerStream _pipe;
         private readonly StreamWriter _writer;
+        private readonly StreamReader _reader;
+        private readonly Func<Task>? _onToggleMuteRequested;
         private readonly Channel<bool> _channel;
         private bool _disposed;
 
-        public ClientConnection(NamedPipeServerStream pipe)
+        public ClientConnection(NamedPipeServerStream pipe, Func<Task>? onToggleMuteRequested)
         {
             _pipe = pipe;
-            _writer = new StreamWriter(pipe, Encoding.UTF8) { AutoFlush = true };
-            // Capacity 1 + DropOldest coalesces rapid spam toggles to the latest state
-            // and guarantees only one task ever writes to _writer.
+            _onToggleMuteRequested = onToggleMuteRequested;
+            _writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true) { AutoFlush = true };
+            _reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
             _channel = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
             {
                 FullMode = BoundedChannelFullMode.DropOldest,
@@ -166,7 +167,33 @@ internal sealed class MuteIpcServer : IDisposable
             _channel.Writer.TryWrite(isMuted);
         }
 
-        public async Task RunWriterAsync(CancellationToken stoppingToken)
+        public async Task RunAsync(CancellationToken stoppingToken)
+        {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            Task writerTask = RunWriterAsync(linkedCts.Token);
+            Task readerTask = RunReaderAsync(linkedCts.Token);
+
+            try
+            {
+                // Drive connection lifetime from readerTask so a short-lived client
+                // sending TOGGLE_MUTE and closing cannot get cancelled by writerTask.
+                await readerTask;
+            }
+            finally
+            {
+                await linkedCts.CancelAsync();
+                try
+                {
+                    await Task.WhenAll(writerTask, readerTask);
+                }
+                catch
+                {
+                    // Ignore cancellation/disconnect exceptions during teardown
+                }
+            }
+        }
+
+        private async Task RunWriterAsync(CancellationToken stoppingToken)
         {
             await foreach (bool isMuted in _channel.Reader.ReadAllAsync(stoppingToken))
             {
@@ -178,6 +205,22 @@ internal sealed class MuteIpcServer : IDisposable
             }
         }
 
+        private async Task RunReaderAsync(CancellationToken stoppingToken)
+        {
+            while (!stoppingToken.IsCancellationRequested && _pipe.IsConnected)
+            {
+                string? line = await _reader.ReadLineAsync(stoppingToken);
+                if (line is null)
+                    break;
+
+                if (string.Equals(line.Trim(), "TOGGLE_MUTE", StringComparison.OrdinalIgnoreCase)
+                    && _onToggleMuteRequested is not null)
+                {
+                    await _onToggleMuteRequested();
+                }
+            }
+        }
+
         public void Dispose()
         {
             if (_disposed)
@@ -185,7 +228,9 @@ internal sealed class MuteIpcServer : IDisposable
 
             _disposed = true;
             _channel.Writer.TryComplete();
+            _reader.Dispose();
             _writer.Dispose();
+            _pipe.Dispose();
         }
     }
 }
