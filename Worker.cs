@@ -9,7 +9,6 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
     private readonly string _overlayExePath = @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
     private Process? _winlogonOverlay;
     private Process? _defaultOverlay;
-    private string _desktopState = "";
     private uint? _activeOverlaySessionId;
     private readonly MuteIpcServer _ipcServer = new();
     private readonly object _audioLock = new();
@@ -121,7 +120,6 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             bool wasScreenLocked = false;
             while (!stoppingToken.IsCancellationRequested)
             {
-                _desktopState = "";
                 bool isMuted;
                 if (TryReadCurrentEndpointMuteState(_enumerator, out bool queriedMuted))
                 {
@@ -162,8 +160,8 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                     }
                     if (_activeOverlaySessionId.HasValue && _activeOverlaySessionId.Value != activeSessionId)
                     {
-                        StopOverlay(ref _defaultOverlay);
                         StopOverlay(ref _winlogonOverlay);
+                        StopOverlay(ref _defaultOverlay);
                     }
 
                     _activeOverlaySessionId = activeSessionId;
@@ -172,8 +170,8 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                 }
                 else
                 {
-                    StopOverlay(ref _defaultOverlay);
                     StopOverlay(ref _winlogonOverlay);
+                    StopOverlay(ref _defaultOverlay);
                     _activeOverlaySessionId = null;
                 }
                 wasScreenLocked = isScreenLocked;
@@ -187,7 +185,6 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             _enumerator?.Dispose();
             _enumerator = null;
             _ipcServer?.Dispose();
-            _desktopState = "";
         }
     }
       private void StopOverlay(ref Process? overlay)
@@ -209,8 +206,9 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
     }
      private void EnsureOverlayRunning(uint sessionId, string desktop, ref Process? overlay, bool isMuted)
     {
+        
         bool isDefaultDesktop = string.Equals(desktop, @"winsta0\Default", StringComparison.OrdinalIgnoreCase);
-        IntPtr baseToken;
+        string desktopState = isDefaultDesktop ? "desktop" : "winlogon";
         if (overlay is { HasExited: false })
         {
             return;
@@ -225,32 +223,16 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             return;
         }
 
-        // Use the service's own SYSTEM token (not a user token).
-        // The Winlogon desktop has a SYSTEM-only DACL, so user tokens cannot
-        // create windows there. This also works pre-logon when no user exists.
-        if (isDefaultDesktop)
-            {
-                if (!NativeMethods.WTSQueryUserToken(sessionId, out baseToken) || baseToken == IntPtr.Zero)
-                {
-                    logger.LogDebug("WTSQueryUserToken unavailable for session {SessionId} (normal before logon).",
-                    sessionId);
-                    return;
-                }
-                
-            }
-        else
+        // Use the service's own SYSTEM token for both Default and Winlogon desktops so
+        // the overlay spawns even before any user logs in (when WTSQueryUserToken has no token).
+        if (!NativeMethods.OpenProcessToken(
+                NativeMethods.GetCurrentProcess(),
+                NativeMethods.TOKEN_DUPLICATE | NativeMethods.TOKEN_QUERY |
+                NativeMethods.TOKEN_ASSIGN_PRIMARY | NativeMethods.TOKEN_ADJUST_SESSIONID,
+                out IntPtr baseToken))
         {
-            _desktopState = "winlogon";
-            
-            if (!NativeMethods.OpenProcessToken(
-                    NativeMethods.GetCurrentProcess(),
-                    NativeMethods.TOKEN_DUPLICATE | NativeMethods.TOKEN_QUERY |
-                    NativeMethods.TOKEN_ASSIGN_PRIMARY | NativeMethods.TOKEN_ADJUST_SESSIONID,
-                    out baseToken))
-            {
-                logger.LogWarning("OpenProcessToken failed: {Err}", Marshal.GetLastWin32Error());
-                return;
-            }
+            logger.LogWarning("OpenProcessToken failed: {Err}", Marshal.GetLastWin32Error());
+            return;
         }
 
         IntPtr primaryToken = IntPtr.Zero;
@@ -311,7 +293,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             uint flags = NativeMethods.CREATE_UNICODE_ENVIRONMENT
                        | NativeMethods.CREATE_NO_WINDOW;
             string flag = isMuted ? "--muted" : "--unmuted";
-            string commandLine = $"\"{_overlayExePath}\" {flag} {_desktopState}";
+            string commandLine = $"\"{_overlayExePath}\" {flag} {desktopState}";
             bool created = NativeMethods.CreateProcessAsUser(
                 primaryToken,
                 _overlayExePath,
