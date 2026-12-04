@@ -38,23 +38,27 @@ else
 Rectangle screenBounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
 int posX = screenBounds.Left + ((screenBounds.Width - iconSize) / 2) - offsetX;
 int posY = screenBounds.Top + (int)((screenBounds.Height * 0.48) + offsetY);
+
 bool isMuted = args.Contains("--muted", StringComparer.OrdinalIgnoreCase);
 
-Bitmap mutedBitmap = Helper.CreateFluentGlyphBitmap(
-    glyph: "\uE74F",
-    size: iconSize,
-    color: Color.White,
-    fontScale: 0.52f);
-Helper.PremultiplyAlpha(mutedBitmap);
+static GlyphBitmaps CreateGlyphBitmaps(string glyph, int size)
+{
+    Color hoverBg = Color.FromArgb(22, 255, 255, 255);
+    Color pressedBg = Color.FromArgb(14, 255, 255, 255);
 
-Bitmap unmutedBitmap = Helper.CreateFluentGlyphBitmap(
-    glyph: "\uE767",
-    size: iconSize,
-    color: Color.White,
-    fontScale: 0.52f);
-Helper.PremultiplyAlpha(unmutedBitmap);
+    // Bitmap.GetHbitmap(Color.FromArgb(0)) already premultiplies Format32bppArgb pixels;
+    // do not call PremultiplyAlpha beforehand or semi-transparent pixels get premultiplied twice and turn dark.
+    Bitmap normal = Helper.CreateFluentGlyphBitmap(glyph, size, Color.White, fontScale: 0.52f);
+    Bitmap hover = Helper.CreateFluentGlyphBitmap(glyph, size, Color.White, fontScale: 0.52f, hoverBg, cornerRadius: 6f);
+    Bitmap pressed = Helper.CreateFluentGlyphBitmap(glyph, size, Color.White, fontScale: 0.52f, pressedBg, cornerRadius: 6f);
 
-using var overlay = new OverlayWindow(iconSize, posX, posY, isMuted, mutedBitmap, unmutedBitmap);
+    return new GlyphBitmaps(normal, hover, pressed);
+}
+
+using var mutedBitmaps = CreateGlyphBitmaps("\uE74F", iconSize);
+using var unmutedBitmaps = CreateGlyphBitmaps("\uE767", iconSize);
+
+using var overlay = new OverlayWindow(iconSize, posX, posY, isMuted, mutedBitmaps, unmutedBitmaps);
 using var cts = new CancellationTokenSource();
 overlay.FormClosed += (_, _) => cts.Cancel();
 overlay.Load += (_, _) =>
@@ -70,6 +74,23 @@ Application.Run(overlay);
 
 
 
+internal sealed class GlyphBitmaps(Bitmap normal, Bitmap hover, Bitmap pressed) : IDisposable
+{
+    public Bitmap Normal { get; } = normal;
+    public Bitmap Hover { get; } = hover;
+    public Bitmap Pressed { get; } = pressed;
+
+    public Bitmap Select(bool isHovered, bool isPressed) =>
+        isPressed ? Pressed : (isHovered ? Hover : Normal);
+
+    public void Dispose()
+    {
+        Normal.Dispose();
+        Hover.Dispose();
+        Pressed.Dispose();
+    }
+}
+
 internal sealed class OverlayWindow : Form
 {
     private const int WS_EX_LAYERED = 0x00080000;
@@ -83,12 +104,83 @@ internal sealed class OverlayWindow : Form
 
     private readonly int _size;
 
-    private readonly Bitmap? _mutedBitmap;
-    private readonly Bitmap? _unmutedBitmap;
+    private readonly GlyphBitmaps _mutedBitmaps;
+    private readonly GlyphBitmaps _unmutedBitmaps;
     private bool _isMuted;
+    private bool _isHovered;
+    private bool _isPressed;
     private int _desiredMuted;
     private int _updateQueued;
+    private Rectangle _iconBounds;
 
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        base.OnMouseEnter(e);
+        if (!_isHovered)
+        {
+            _isHovered = true;
+            RenderIcon();
+        }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (_isHovered || _isPressed)
+        {
+            _isHovered = false;
+            _isPressed = false;
+            RenderIcon();
+        }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+
+        if (e.Button != MouseButtons.Left || !_iconBounds.Contains(e.Location))
+        {
+            return;
+        }
+
+        if (!_isPressed)
+        {
+            _isPressed = true;
+            RenderIcon();
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+
+        if (e.Button != MouseButtons.Left)
+        {
+            return;
+        }
+
+        bool wasPressed = _isPressed;
+        if (_isPressed)
+        {
+            _isPressed = false;
+            RenderIcon();
+        }
+
+        if (wasPressed && _iconBounds.Contains(e.Location))
+        {
+            _ = Helper.SendToggleMuteAsync();
+        }
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture && _isPressed)
+        {
+            _isPressed = false;
+            RenderIcon();
+        }
+    }
     public void SyncInitialMuteState()
     {
         _isMuted = Volatile.Read(ref _desiredMuted) == 1;
@@ -142,19 +234,20 @@ protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            _mutedBitmap?.Dispose();
-            _unmutedBitmap?.Dispose();
+            _mutedBitmaps.Dispose();
+            _unmutedBitmaps.Dispose();
         }
 
         base.Dispose(disposing);
     }
-    public OverlayWindow(int size, int x, int y,bool initialMuted, Bitmap? mutedBitmap, Bitmap? unmutedBitmap)
+    public OverlayWindow(int size, int x, int y, bool initialMuted, GlyphBitmaps mutedBitmaps, GlyphBitmaps unmutedBitmaps)
     {
         _size = size;
+        _iconBounds = new Rectangle(0,0,size,size);
         _isMuted = initialMuted;
         _desiredMuted = initialMuted ? 1 : 0;
-        _mutedBitmap = mutedBitmap;
-        _unmutedBitmap = unmutedBitmap;
+        _mutedBitmaps = mutedBitmaps;
+        _unmutedBitmaps = unmutedBitmaps;
 
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -178,8 +271,9 @@ protected override void Dispose(bool disposing)
 
     public void RenderIcon()
     {
-        Bitmap? activeBitmap = _isMuted ? _mutedBitmap : _unmutedBitmap;
-        if (!IsHandleCreated || IsDisposed || activeBitmap == null) return;
+        if (!IsHandleCreated || IsDisposed) return;
+        GlyphBitmaps activeSet = _isMuted ? _mutedBitmaps : _unmutedBitmaps;
+        Bitmap activeBitmap = activeSet.Select(_isHovered, _isPressed);
 
         IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
         IntPtr memDc = NativeMethods.CreateCompatibleDC(screenDc);
