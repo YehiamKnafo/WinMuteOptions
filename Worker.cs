@@ -1,10 +1,70 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.ServiceProcess;
 using System.Text;
 using NAudio.CoreAudioApi;
 namespace LockScreenMuteService;
 
-public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
+public enum SessionLockState
+{
+    Unknown,
+    Locked,
+    Unlocked
+}
+
+public sealed class SessionLockTracker
+{
+    private readonly object _lock = new();
+    private readonly Dictionary<uint, SessionLockState> _states = new();
+
+    public void OnSessionChange(SessionChangeDescription changeDescription)
+    {
+        if (changeDescription.SessionId < 0)
+            return;
+
+        uint sid = (uint)changeDescription.SessionId;
+        lock (_lock)
+        {
+            switch (changeDescription.Reason)
+            {
+                case SessionChangeReason.SessionLock:
+                    _states[sid] = SessionLockState.Locked;
+                    break;
+                case SessionChangeReason.SessionUnlock:
+                case SessionChangeReason.SessionLogon:
+                    _states[sid] = SessionLockState.Unlocked;
+                    break;
+                case SessionChangeReason.SessionLogoff:
+                case SessionChangeReason.ConsoleDisconnect:
+                    _states[sid] = SessionLockState.Unknown;
+                    break;
+            }
+        }
+    }
+
+    public SessionLockState GetState(uint sessionId)
+    {
+        lock (_lock)
+        {
+            return _states.TryGetValue(sessionId, out SessionLockState state)
+                ? state
+                : SessionLockState.Unknown;
+        }
+    }
+
+    public void TryMarkInitiallyUnlocked(uint sessionId)
+    {
+        lock (_lock)
+        {
+            if (!_states.TryGetValue(sessionId, out SessionLockState existing) || existing == SessionLockState.Unknown)
+            {
+                _states[sessionId] = SessionLockState.Unlocked;
+            }
+        }
+    }
+}
+
+public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker sessionTracker) : BackgroundService
 {
     private readonly string _overlayExePath = @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
     private Process? _winlogonOverlay;
@@ -71,7 +131,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
         }
     }
 
-    private static bool IsSessionLocked(uint activeSessionId)
+    private static bool IsLogonUiRunning(uint activeSessionId)
     {
         Process[] processes = Process.GetProcessesByName("LogonUI");
         try
@@ -100,6 +160,20 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                 process.Dispose();
             }
         }
+    }
+
+    private static bool HasLoggedInUser(uint sessionId)
+    {
+        if (NativeMethods.WTSQueryUserToken(sessionId, out IntPtr userToken))
+        {
+            if (userToken != IntPtr.Zero)
+            {
+                NativeMethods.CloseHandle(userToken);
+            }
+            return true;
+        }
+
+        return false;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -141,8 +215,25 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
 
                 uint activeSessionId = NativeMethods.WTSGetActiveConsoleSessionId();
                 bool hasActiveSession = activeSessionId != 0xFFFFFFFF;
-                // LogonUI.exe runs in the session only when the screen is locked / on the credential screen.
-                bool isScreenLocked = hasActiveSession && IsSessionLocked(activeSessionId);
+                bool logonUiRunning = hasActiveSession && IsLogonUiRunning(activeSessionId);
+
+                bool isScreenLocked = false;
+                if (hasActiveSession)
+                {
+                    SessionLockState lockState = sessionTracker.GetState(activeSessionId);
+                    if (lockState == SessionLockState.Unknown && !logonUiRunning && HasLoggedInUser(activeSessionId))
+                    {
+                        sessionTracker.TryMarkInitiallyUnlocked(activeSessionId);
+                        lockState = sessionTracker.GetState(activeSessionId);
+                    }
+
+                    isScreenLocked = lockState switch
+                    {
+                        SessionLockState.Unlocked => false,
+                        SessionLockState.Locked => logonUiRunning,
+                        _ => logonUiRunning // Pre-logon / cold boot before any user has signed in
+                    };
+                }
                 if (hasActiveSession && isScreenLocked)
                 {
                     if (!wasScreenLocked)
