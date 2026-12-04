@@ -9,6 +9,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
     private readonly string _overlayExePath = @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
     private Process? _winlogonOverlay;
     private Process? _defaultOverlay;
+    private string _desktopState = "";
     private uint? _activeOverlaySessionId;
     private readonly MuteIpcServer _ipcServer = new();
     private readonly object _audioLock = new();
@@ -120,6 +121,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             bool wasScreenLocked = false;
             while (!stoppingToken.IsCancellationRequested)
             {
+                _desktopState = "";
                 bool isMuted;
                 if (TryReadCurrentEndpointMuteState(_enumerator, out bool queriedMuted))
                 {
@@ -165,8 +167,8 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                     }
 
                     _activeOverlaySessionId = activeSessionId;
-                    EnsureOverlayRunning(activeSessionId, @"winsta0\Default", ref _defaultOverlay, isMuted, "desktop");
-                    EnsureOverlayRunning(activeSessionId, @"winsta0\Winlogon", ref _winlogonOverlay, isMuted,"winlogon");
+                    EnsureOverlayRunning(activeSessionId, @"winsta0\Default", ref _defaultOverlay, isMuted);
+                    EnsureOverlayRunning(activeSessionId, @"winsta0\Winlogon", ref _winlogonOverlay, isMuted);
                 }
                 else
                 {
@@ -185,6 +187,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             _enumerator?.Dispose();
             _enumerator = null;
             _ipcServer?.Dispose();
+            _desktopState = "";
         }
     }
       private void StopOverlay(ref Process? overlay)
@@ -204,7 +207,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
         overlay?.Dispose();
         overlay = null;
     }
-     private void EnsureOverlayRunning(uint sessionId, string desktop, ref Process? overlay, bool isMuted, string desktopState)
+     private void EnsureOverlayRunning(uint sessionId, string desktop, ref Process? overlay, bool isMuted)
     {
         bool isDefaultDesktop = string.Equals(desktop, @"winsta0\Default", StringComparison.OrdinalIgnoreCase);
         IntPtr baseToken;
@@ -233,9 +236,11 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
                     sessionId);
                     return;
                 }
+                
             }
         else
         {
+            _desktopState = "winlogon";
             
             if (!NativeMethods.OpenProcessToken(
                     NativeMethods.GetCurrentProcess(),
@@ -306,7 +311,7 @@ public sealed partial class Worker(ILogger<Worker> logger) : BackgroundService
             uint flags = NativeMethods.CREATE_UNICODE_ENVIRONMENT
                        | NativeMethods.CREATE_NO_WINDOW;
             string flag = isMuted ? "--muted" : "--unmuted";
-            string commandLine = $"\"{_overlayExePath}\" {flag} {desktopState}";
+            string commandLine = $"\"{_overlayExePath}\" {flag} {_desktopState}";
             bool created = NativeMethods.CreateProcessAsUser(
                 primaryToken,
                 _overlayExePath,
