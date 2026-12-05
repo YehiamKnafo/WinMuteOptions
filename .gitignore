@@ -2,3 +2,5 @@
 /bin
 [Bb]in/
 [Oo]bj/
+tracelog.ps1
+iconCreation.cs
