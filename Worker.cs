@@ -66,6 +66,11 @@ public sealed class SessionLockTracker
 
 public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker sessionTracker) : BackgroundService
 {
+
+    //on test - 
+    // @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
+    //on prod - 
+    // @"C:\Program Files\LockScreenMute\LockScreenMute\LockScreenMute.exe";
     private readonly string _overlayExePath = @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
     private Process? _winlogonOverlay;
     private Process? _defaultOverlay;

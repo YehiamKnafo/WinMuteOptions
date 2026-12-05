@@ -13,3 +13,11 @@ Copy-Item -Path ".\LockScreenMuteService\*" -Destination "C:\Program Files\LockS
 # New-Item -Path "C:\Program Files\LockScreenMuteService" -ItemType "Directory" -Force | Out-Null
 # Copy-Item -Path "E:\computerScience\C#\LockScreenMuteProject\LockScreenMuteService\LockScreenMuteService\*" -Destination "C:\Program Files\LockScreenMuteService" -Recurse -Force
 # Start-Process -FilePath "LockScreenMuteService.exe" -WorkingDirectory "C:\Program Files\LockScreenMuteService" 
+# 1. Register the service (created in Stopped state, set to auto-start on future boots)
+# New-Service -Name "LockScreenMuteService" `
+#             -BinaryPathName '"C:\Program Files\LockScreenMute\LockScreenMuteService\LockScreenMuteService.exe"' `
+#             -DisplayName "Lock Screen Mute Service" `
+#             -StartupType Automatic
+
+# # 2. Start it immediately for the current session
+# Start-Service -Name "LockScreenMuteService"
