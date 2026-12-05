@@ -3,11 +3,15 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Security.Principal;
+using Microsoft.Win32;
 namespace LockScreenMuteController;
 
 internal static class Program
 {
     private const string ServiceName = "LockScreenMuteService";
+    private const string AppName = "LockScreenMuteController";
+    private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string SettingsKeyPath = @"Software\LockScreenMuteController";
     private static bool IsElevated()
     {
         using var identity = WindowsIdentity.GetCurrent();
@@ -34,9 +38,10 @@ internal static class Program
         }
         return; // Exit the elevated worker process after doing the SCM action
     }
+    bool forceMinimizedArg = args.Contains("--minimized", StringComparer.OrdinalIgnoreCase);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new ControllerForm());
+        Application.Run(new ControllerForm(forceMinimizedArg));
     }
 
     private sealed class ControllerForm : Form
@@ -44,94 +49,249 @@ internal static class Program
         private readonly Label _statusLabel = new() { AutoSize = true, Location = new Point(16, 16) };
         private readonly Button _startButton = new() { Text = "Start", Location = new Point(16, 46), Width = 95 };
         private readonly Button _stopButton = new() { Text = "Stop", Location = new Point(120, 46), Width = 95 };
-        private readonly CheckBox _launchOnBootCheck = new() { Text = "Launch on boot", AutoSize = true, Location = new Point(16, 86) };
+        private readonly CheckBox _serviceAutoStartCheck = new() { Text = "Launch service on boot", AutoSize = true, Location = new Point(16, 82) };
         private readonly CheckBox _muteOnLockCheck = new() { Text = "Mute on lock", AutoSize = true, Location = new Point(16, 114) };
+        private readonly CheckBox _controllerStartupCheck = new() { Text = "Start controller on boot", AutoSize = true, Location = new Point(16, 134) };
+        private readonly CheckBox _startMinimizedCheck = new() { Text = "Start minimized to tray", AutoSize = true, Location = new Point(16, 160) };
+        private readonly CheckBox _closeToTrayCheck = new() { Text = "Close to tray (uncheck = exit)", AutoSize = true, Location = new Point(16, 186) };
 
+        private readonly NotifyIcon _trayIcon;
+        private readonly ContextMenuStrip _trayMenu;
+        private readonly bool _forceMinimizedArg;
+
+        private bool _exitRequested;
         private bool _updatingUi;
+        private bool _startHidden;
 
-        public ControllerForm()
+
+        public ControllerForm(bool forceMinimizedArg)
         {
+            _forceMinimizedArg = forceMinimizedArg;
+
             Text = "LockScreenMute Controller";
             ClientSize = new Size(240, 155);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
+            _trayMenu = new ContextMenuStrip();
+            _trayMenu.Items.Add("Open", null, (_, _) => ShowFromTray());
+            _trayMenu.Items.Add("Exit", null, (_, _) => ExitApplication());
 
-            Controls.AddRange([_statusLabel, _startButton, _stopButton, _launchOnBootCheck, _muteOnLockCheck]);
+            _trayIcon = new NotifyIcon
+            {
+                Text = "LockScreenMute Controller",
+                Icon = SystemIcons.Application,
+                ContextMenuStrip = _trayMenu,
+                Visible = true
+            };
+            _trayIcon.DoubleClick += (_, _) => ShowFromTray();
+
+            Controls.AddRange([
+                _statusLabel,
+                _startButton, 
+                _stopButton, 
+                _serviceAutoStartCheck, 
+                _muteOnLockCheck,
+                _controllerStartupCheck,
+                _startMinimizedCheck,
+                _closeToTrayCheck
+                ]);
 
             _startButton.Click += async (_, _) => await RunServiceActionAsync(start: true);
             _stopButton.Click += async (_, _) => await RunServiceActionAsync(start: false);
-            _launchOnBootCheck.CheckedChanged += OnLaunchOnBootChanged;
+            _serviceAutoStartCheck.CheckedChanged += OnServiceAutoStartChanged;
             _muteOnLockCheck.CheckedChanged += OnMuteOnLockChanged;
+            _controllerStartupCheck.CheckedChanged += OnControllerStartupChanged;
+            _startMinimizedCheck.CheckedChanged += OnPreferenceChanged;
+            _closeToTrayCheck.CheckedChanged += OnPreferenceChanged;
 
-            Load += (_, _) => RefreshServiceState();
+
+            Load += (_, _) => 
+            {
+                LoadPreferencesAndStartup();
+                RefreshServiceState();
+                if (_forceMinimizedArg || _startMinimizedCheck.Checked)
+                {
+                    _startHidden = true;
+                    WindowState = FormWindowState.Minimized;
+                    ShowInTaskbar = false;
+                    Hide();
+                }
+            };
+            FormClosing += (_,e) =>
+            {
+              if (!_exitRequested && e.CloseReason == CloseReason.UserClosing && _closeToTrayCheck.Checked)
+              {
+                e.Cancel = true;
+                ShowInTaskbar = false;
+                Hide();
+                return;
+              }
+              _trayIcon.Visible = false;
+              _trayIcon.Dispose();
+              _trayMenu.Dispose();  
+            };
         }
-private static void WaitForSettle(ServiceControllerStatus targetStatus, TimeSpan timeout)
-{
-    var sw = Stopwatch.StartNew();
-    using var sc = new ServiceController(ServiceName);
+        protected override void SetVisibleCore(bool value)
+        {
+            if (_startHidden && value)
+            {
+                _startHidden = false;
+                if (!IsHandleCreated)
+                    CreateHandle();
+                base.SetVisibleCore(false);
+                return;
+            }
 
-    while (sw.Elapsed < timeout)
+            base.SetVisibleCore(value);
+        }
+        private void ShowFromTray()
+        {
+            _startHidden = false;
+            ShowInTaskbar = true;
+            Show();
+            WindowState = FormWindowState.Normal;
+            Activate();
+        }
+        private void ExitApplication()
+        {
+            _exitRequested = true;
+            _trayIcon.Visible = false;
+            Close();
+        }
+        private void LoadPreferencesAndStartup()
+        {
+            _updatingUi = true;
+            try
+            {
+                using RegistryKey? runKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
+                object? runVal = runKey?.GetValue(AppName);
+                _controllerStartupCheck.Checked = runVal is string s && !string.IsNullOrWhiteSpace(s);
+
+                using RegistryKey? settingsKey = Registry.CurrentUser.OpenSubKey(SettingsKeyPath, writable: false);
+                bool startMinimized = Convert.ToInt32(settingsKey?.GetValue("StartMinimized", 0)) == 1;
+                bool closeToTray = Convert.ToInt32(settingsKey?.GetValue("CloseToTray", 1)) == 1;
+
+                _startMinimizedCheck.Checked = startMinimized;
+                _closeToTrayCheck.Checked = closeToTray;
+            }
+            finally
+            {
+                _updatingUi = false;
+                
+            }
+        }
+        private void OnPreferenceChanged(object? sender, EventArgs e)
+        {
+            if (_updatingUi) return;
+
+            try
+            {
+                using RegistryKey settingsKey = Registry.CurrentUser.CreateSubKey(SettingsKeyPath, writable: true);
+                settingsKey.SetValue("StartMinimized", _startMinimizedCheck.Checked ? 1 : 0, RegistryValueKind.DWord);
+                settingsKey.SetValue("CloseToTray", _closeToTrayCheck.Checked ? 1 : 0, RegistryValueKind.DWord);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"Could not save controller preferences:\n{ex.Message}",
+                    "Preferences", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        private void OnControllerStartupChanged(object? sender, EventArgs e)
+        {
+            if (_updatingUi) return;
+
+            try
+            {
+                using RegistryKey runKey = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
+                if (_controllerStartupCheck.Checked)
+                {
+                    string exePath = Application.ExecutablePath;
+                    runKey.SetValue(AppName, $"\"{exePath}\"");
+                }
+                else
+                {
+                    runKey.DeleteValue(AppName, throwOnMissingValue: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"Could not update login startup entry:\n{ex.Message}",
+                    "Startup Entry", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                LoadPreferencesAndStartup();
+            }
+        }
+
+        
+
+
+
+    private void RefreshServiceState()
     {
-        sc.Refresh();
-        if (sc.Status == targetStatus)
+        if (InvokeRequired)
+        {
+            BeginInvoke(RefreshServiceState);
             return;
+        }
 
-        if (targetStatus == ServiceControllerStatus.Running && sc.Status == ServiceControllerStatus.Stopped)
-            return;
+        _updatingUi = true;
+        try
+        {
+            using var sc = new ServiceController(ServiceName);
+            sc.Refresh();
 
-        if (targetStatus == ServiceControllerStatus.Stopped && sc.Status == ServiceControllerStatus.Running)
-            return;
+            ServiceControllerStatus status = sc.Status;
+            _statusLabel.Text = $"Service status: {status}";
+            _statusLabel.Update();
 
-        Thread.Sleep(200);
+            _startButton.Enabled = status == ServiceControllerStatus.Stopped;
+            _stopButton.Enabled = status is ServiceControllerStatus.Running
+                or ServiceControllerStatus.StartPending
+                or ServiceControllerStatus.StopPending;
+            _serviceAutoStartCheck.Enabled = true;
+            _serviceAutoStartCheck.Checked = sc.StartType == ServiceStartMode.Automatic;
+        }
+        catch (InvalidOperationException)
+        {
+            _statusLabel.Text = "Service status: Not installed";
+            _statusLabel.Update();
+            _startButton.Enabled = false;
+            _stopButton.Enabled = false;
+            _serviceAutoStartCheck.Enabled = false;
+        }
+        catch (Exception ex)
+        {
+            _statusLabel.Text = $"Status error: {ex.Message}";
+            _statusLabel.Update();
+            _startButton.Enabled = true;
+            _stopButton.Enabled = true;
+            Debug.WriteLine($"[Controller] Refresh failed: {ex}");
+        }
+        finally
+        {
+            _updatingUi = false;
+        }
     }
-}
-private void RefreshServiceState()
-{
-    if (InvokeRequired)
-    {
-        BeginInvoke(RefreshServiceState);
-        return;
-    }
+            private static void WaitForSettle(ServiceControllerStatus targetStatus, TimeSpan timeout)
+        {
+            var sw = Stopwatch.StartNew();
+            using var sc = new ServiceController(ServiceName);
 
-    _updatingUi = true;
-    try
-    {
-        using var sc = new ServiceController(ServiceName);
-        sc.Refresh();
+            while (sw.Elapsed < timeout)
+            {
+                sc.Refresh();
+                if (sc.Status == targetStatus)
+                    return;
 
-        ServiceControllerStatus status = sc.Status;
-        _statusLabel.Text = $"Service status: {status}";
-        _statusLabel.Update();
+                if (targetStatus == ServiceControllerStatus.Running && sc.Status == ServiceControllerStatus.Stopped)
+                    return;
 
-        _startButton.Enabled = status == ServiceControllerStatus.Stopped;
-        _stopButton.Enabled = status is ServiceControllerStatus.Running
-            or ServiceControllerStatus.StartPending
-            or ServiceControllerStatus.StopPending;
-        _launchOnBootCheck.Enabled = true;
-        _launchOnBootCheck.Checked = sc.StartType == ServiceStartMode.Automatic;
-    }
-    catch (InvalidOperationException)
-    {
-        _statusLabel.Text = "Service status: Not installed";
-        _statusLabel.Update();
-        _startButton.Enabled = false;
-        _stopButton.Enabled = false;
-        _launchOnBootCheck.Enabled = false;
-    }
-    catch (Exception ex)
-    {
-        _statusLabel.Text = $"Status error: {ex.Message}";
-        _statusLabel.Update();
-        _startButton.Enabled = true;
-        _stopButton.Enabled = true;
-        Debug.WriteLine($"[Controller] Refresh failed: {ex}");
-    }
-    finally
-    {
-        _updatingUi = false;
-    }
-}
+                if (targetStatus == ServiceControllerStatus.Stopped && sc.Status == ServiceControllerStatus.Running)
+                    return;
+
+                Thread.Sleep(200);
+            }
+        }
 
 private async Task RunServiceActionAsync(bool start)
 {
@@ -211,12 +371,11 @@ private async Task RunServiceActionAsync(bool start)
         RefreshServiceState();
     }
 }
-
-        private void OnLaunchOnBootChanged(object? sender, EventArgs e)
+private void OnServiceAutoStartChanged(object? sender, EventArgs e)
         {
             if (_updatingUi) return;
 
-            bool enableAuto = _launchOnBootCheck.Checked;
+            bool enableAuto = _serviceAutoStartCheck.Checked;
             try
             {
                 ServiceConfigNative.SetAutomaticStart(ServiceName, enableAuto);
@@ -225,10 +384,11 @@ private async Task RunServiceActionAsync(bool start)
             catch (Exception ex)
             {
                 MessageBox.Show(this, $"Could not update startup mode:\n{ex.Message}",
-                    "Launch on Boot", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    "Service Auto-Start", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 RefreshServiceState();
             }
         }
+
 
         private void OnMuteOnLockChanged(object? sender, EventArgs e)
         {
