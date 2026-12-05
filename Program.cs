@@ -2,16 +2,38 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
-
+using System.Security.Principal;
 namespace LockScreenMuteController;
 
 internal static class Program
 {
     private const string ServiceName = "LockScreenMuteService";
+    private static bool IsElevated()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var principal = new WindowsPrincipal(identity);
+        return principal.IsInRole(WindowsBuiltInRole.Administrator);
+    }
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        // In Main():
+    if (args.Length > 0 && IsElevated())
+    {
+        using var sc = new ServiceController(ServiceName);
+        if (args[0] == "--start" && sc.Status == ServiceControllerStatus.Stopped)
+        {
+            sc.Start();
+            sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(10));
+        }
+        else if (args[0] == "--stop" && sc.Status != ServiceControllerStatus.Stopped)
+        {
+            sc.Stop();
+            sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(10));
+        }
+        return; // Exit the elevated worker process after doing the SCM action
+    }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new ControllerForm());
@@ -44,69 +66,151 @@ internal static class Program
 
             Load += (_, _) => RefreshServiceState();
         }
+private static void WaitForSettle(ServiceControllerStatus targetStatus, TimeSpan timeout)
+{
+    var sw = Stopwatch.StartNew();
+    using var sc = new ServiceController(ServiceName);
 
-        private void RefreshServiceState()
+    while (sw.Elapsed < timeout)
+    {
+        sc.Refresh();
+        if (sc.Status == targetStatus)
+            return;
+
+        if (targetStatus == ServiceControllerStatus.Running && sc.Status == ServiceControllerStatus.Stopped)
+            return;
+
+        if (targetStatus == ServiceControllerStatus.Stopped && sc.Status == ServiceControllerStatus.Running)
+            return;
+
+        Thread.Sleep(200);
+    }
+}
+private void RefreshServiceState()
+{
+    if (InvokeRequired)
+    {
+        BeginInvoke(RefreshServiceState);
+        return;
+    }
+
+    _updatingUi = true;
+    try
+    {
+        using var sc = new ServiceController(ServiceName);
+        sc.Refresh();
+
+        ServiceControllerStatus status = sc.Status;
+        _statusLabel.Text = $"Service status: {status}";
+        _statusLabel.Update();
+
+        _startButton.Enabled = status == ServiceControllerStatus.Stopped;
+        _stopButton.Enabled = status is ServiceControllerStatus.Running
+            or ServiceControllerStatus.StartPending
+            or ServiceControllerStatus.StopPending;
+        _launchOnBootCheck.Enabled = true;
+        _launchOnBootCheck.Checked = sc.StartType == ServiceStartMode.Automatic;
+    }
+    catch (InvalidOperationException)
+    {
+        _statusLabel.Text = "Service status: Not installed";
+        _statusLabel.Update();
+        _startButton.Enabled = false;
+        _stopButton.Enabled = false;
+        _launchOnBootCheck.Enabled = false;
+    }
+    catch (Exception ex)
+    {
+        _statusLabel.Text = $"Status error: {ex.Message}";
+        _statusLabel.Update();
+        _startButton.Enabled = true;
+        _stopButton.Enabled = true;
+        Debug.WriteLine($"[Controller] Refresh failed: {ex}");
+    }
+    finally
+    {
+        _updatingUi = false;
+    }
+}
+
+private async Task RunServiceActionAsync(bool start)
+{
+    _startButton.Enabled = false;
+    _stopButton.Enabled = false;
+
+    ServiceControllerStatus desiredStatus = start
+        ? ServiceControllerStatus.Running
+        : ServiceControllerStatus.Stopped;
+
+    if (!IsElevated())
+    {
+        try
         {
-            _updatingUi = true;
-            try
+            string action = start ? "start" : "stop";
+            var elevatePsi = new ProcessStartInfo
             {
-                using var sc = new ServiceController(ServiceName);
-                _statusLabel.Text = $"Service status: {sc.Status}";
-                _startButton.Enabled = sc.Status == ServiceControllerStatus.Stopped;
-                _stopButton.Enabled = sc.Status == ServiceControllerStatus.Running;
-                _launchOnBootCheck.Enabled = true;
-                _launchOnBootCheck.Checked = sc.StartType == ServiceStartMode.Automatic;
-            }
-            catch (InvalidOperationException)
-            {
-                _statusLabel.Text = "Service status: Not installed";
-                _startButton.Enabled = false;
-                _stopButton.Enabled = false;
-                _launchOnBootCheck.Enabled = false;
-            }
-            catch (Exception ex)
-            {
-                _statusLabel.Text = $"Status error: {ex.Message}";
-                Debug.WriteLine($"[Controller] Refresh failed: {ex}");
-            }
-            finally
-            {
-                _updatingUi = false;
-            }
-        }
+                FileName = "sc.exe",
+                Arguments = $"{action} {ServiceName}",
+                UseShellExecute = true,
+                Verb = "runas"
+            };
 
-        private async Task RunServiceActionAsync(bool start)
-        {
-            _startButton.Enabled = false;
-            _stopButton.Enabled = false;
-
-            try
+            using var elevatedProcess = Process.Start(elevatePsi);
+            if (elevatedProcess is not null)
             {
                 await Task.Run(() =>
                 {
-                    using var sc = new ServiceController(ServiceName);
-                    if (start && sc.Status == ServiceControllerStatus.Stopped)
-                    {
-                        sc.Start();
-                        sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(10));
-                    }
-                    else if (!start && sc.Status != ServiceControllerStatus.Stopped)
-                    {
-                        sc.Stop();
-                        sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(10));
-                    }
+                    elevatedProcess.WaitForExit();
+                    WaitForSettle(desiredStatus, TimeSpan.FromSeconds(10));
                 });
             }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, $"Failed to {(start ? "start" : "stop")} service:\n{ex.Message}",
-                    "Service Control", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            finally
-            {
-                RefreshServiceState();
-            }
         }
+        catch (Win32Exception)
+        {
+            // User cancelled the UAC prompt
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Elevated {(start ? "start" : "stop")} failed:\n{ex.Message}",
+                "Service Control", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            RefreshServiceState();
+        }
+
+        return;
+    }
+
+    try
+    {
+        await Task.Run(() =>
+        {
+            using var sc = new ServiceController(ServiceName);
+            sc.Refresh();
+
+            if (start && sc.Status == ServiceControllerStatus.Stopped)
+            {
+                sc.Start();
+                sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(10));
+            }
+            else if (!start && sc.Status != ServiceControllerStatus.Stopped)
+            {
+                sc.Stop();
+                sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(10));
+            }
+        });
+    }
+    catch (Exception ex)
+    {
+        MessageBox.Show(this, $"Failed to {(start ? "start" : "stop")} service:\n{ex.Message}",
+            "Service Control", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+    finally
+    {
+        RefreshServiceState();
+    }
+}
 
         private void OnLaunchOnBootChanged(object? sender, EventArgs e)
         {
