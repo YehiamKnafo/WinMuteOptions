@@ -12,6 +12,7 @@ internal static class Program
     private const string AppName = "LockScreenMuteController";
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string SettingsKeyPath = @"Software\LockScreenMuteController";
+    private const string ServiceSettingsKeyPath = @"SOFTWARE\LockScreenMuteService";
     private const string InstanceMutexName = @"Local\LockScreenMuteController_SingleInstance";
     private const string ShowEventName = @"Local\LockScreenMuteController_ShowWindow";
     private static bool IsElevated()
@@ -117,10 +118,24 @@ internal static class Program
         }
     }
 
+    private static bool ReadPersistedMuteOnLock()
+    {
+        try
+        {
+            using RegistryKey? key = Registry.LocalMachine.OpenSubKey(ServiceSettingsKeyPath, writable: false);
+            return Convert.ToInt32(key?.GetValue("MuteOnLock", 0)) == 1;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private async Task RefreshMuteOnLockStateAsync()
     {
         bool serviceRunning = _stopButton.Enabled && !_startButton.Enabled;
-        bool muteOnLock = serviceRunning && await ControllerIpcClient.GetMuteOnLockAsync();
+        bool? ipcMuteOnLock = serviceRunning ? await ControllerIpcClient.GetMuteOnLockAsync() : null;
+        bool muteOnLock = ipcMuteOnLock ?? ReadPersistedMuteOnLock();
 
         _updatingUi = true;
         try

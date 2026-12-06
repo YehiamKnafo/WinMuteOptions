@@ -142,7 +142,7 @@ internal static class ControllerIpcClient
             return false;
         }
     }
-    public static async Task<bool> GetMuteOnLockAsync(CancellationToken cancellationToken = default)
+    public static async Task<bool?> GetMuteOnLockAsync(CancellationToken cancellationToken = default)
     {
         try
         {
@@ -170,7 +170,7 @@ internal static class ControllerIpcClient
             {
                 string? response = await reader.ReadLineAsync(ct);
                 if (response is null)
-                    return false;
+                    return null;
 
                 string trimmed = response.Trim();
                 if (string.Equals(trimmed, "MUTE_ON_LOCK:TRUE", StringComparison.OrdinalIgnoreCase))
@@ -182,7 +182,7 @@ internal static class ControllerIpcClient
         }
         catch
         {
-            return false;
+            return null;
         }
     }
 
