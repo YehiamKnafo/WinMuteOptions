@@ -15,10 +15,15 @@ internal sealed class MuteIpcServer : IDisposable
     private bool _currentMuted;
     private bool _disposed;
     public Func<Task>? OnToggleMuteRequested { get; set; }
-    public MuteIpcServer(string pipeName = "LockScreenMuteIpc", Func<Task>? onToggleMuteRequested = null)
+    public Func<bool, Task>? OnSetMuteOnLockRequested { get; set; }
+    public MuteIpcServer(
+    string pipeName = "LockScreenMuteIpc",
+     Func<Task>? onToggleMuteRequested = null,
+     Func<bool, Task>? onSetMuteOnLockRequested = null)
     {
         _pipeName = pipeName;
         OnToggleMuteRequested = onToggleMuteRequested;
+        OnSetMuteOnLockRequested = onSetMuteOnLockRequested;
     }
 
     public void SetInitialMuteState(bool isMuted)
@@ -66,7 +71,10 @@ internal sealed class MuteIpcServer : IDisposable
                         break;
                     }
 
-                    client = new ClientConnection(server, () => OnToggleMuteRequested is { } handler ? handler() : Task.CompletedTask);
+                    client = new ClientConnection(
+                        server, 
+                        () => OnToggleMuteRequested is { } handler ? handler() : Task.CompletedTask,
+                        enabled => OnSetMuteOnLockRequested is { } handler ? handler(enabled) : Task.CompletedTask);
                     client.Enqueue(_currentMuted);
                     _clients.Add(client);
                 }
@@ -145,13 +153,18 @@ internal sealed class MuteIpcServer : IDisposable
         private readonly StreamWriter _writer;
         private readonly StreamReader _reader;
         private readonly Func<Task>? _onToggleMuteRequested;
+        private readonly Func<bool, Task>? _onSetMuteOnLockRequested;
         private readonly Channel<bool> _channel;
         private bool _disposed;
 
-        public ClientConnection(NamedPipeServerStream pipe, Func<Task>? onToggleMuteRequested)
+        public ClientConnection(
+            NamedPipeServerStream pipe, 
+            Func<Task>? onToggleMuteRequested,
+            Func<bool, Task>? onSetMuteOnLockRequested)
         {
             _pipe = pipe;
             _onToggleMuteRequested = onToggleMuteRequested;
+            _onSetMuteOnLockRequested = onSetMuteOnLockRequested;
             _writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true) { AutoFlush = true };
             _reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
             _channel = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
@@ -213,10 +226,21 @@ internal sealed class MuteIpcServer : IDisposable
                 if (line is null)
                     break;
 
-                if (string.Equals(line.Trim(), "TOGGLE_MUTE", StringComparison.OrdinalIgnoreCase)
+                
+                string trimmed = line.Trim();
+                if (string.Equals(trimmed, "TOGGLE_MUTE", StringComparison.OrdinalIgnoreCase)
                     && _onToggleMuteRequested is not null)
                 {
                     await _onToggleMuteRequested();
+                }
+                else if(string.Equals(trimmed, "SET_MUTE_ON_LOCK:TRUE", StringComparison.OrdinalIgnoreCase) && _onSetMuteOnLockRequested is not null)
+                {
+                    await _onSetMuteOnLockRequested(true);
+                }
+                else if (string.Equals(trimmed, "SET_MUTE_ON_LOCK:FALSE", StringComparison.OrdinalIgnoreCase)
+                    && _onSetMuteOnLockRequested is not null)
+                {
+                    await _onSetMuteOnLockRequested(false);
                 }
             }
         }

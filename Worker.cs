@@ -78,8 +78,10 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
     private readonly MuteIpcServer _ipcServer = new();
     private readonly object _audioLock = new();
     private MMDeviceEnumerator? _enumerator;
+    private bool _muteOnLockEnabled = false;
     private Task ToggleDefaultEndpointMuteAsync()
-{
+    
+    {
     lock (_audioLock)
     {
         if (_enumerator is null)
@@ -185,6 +187,7 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
     {
         _enumerator = new MMDeviceEnumerator();
         _ipcServer.OnToggleMuteRequested = ToggleDefaultEndpointMuteAsync;
+        _ipcServer.OnSetMuteOnLockRequested = enabled => { _muteOnLockEnabled = enabled; return Task.CompletedTask; };
 
         try
         {
@@ -246,8 +249,8 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
                         try
                         {
                             using MMDevice device = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                            device.AudioEndpointVolume.Mute = true;
-                        }
+                            //here i need to wire the ipc so if mute on lock unticked its false and if its ticked its true keep in mind this statement is inside a while loop 
+                            device.AudioEndpointVolume.Mute = _muteOnLockEnabled;                        }
                         catch (Exception ex)
                         {
                             
