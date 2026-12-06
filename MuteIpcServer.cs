@@ -1,4 +1,4 @@
-using System.IO;
+
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -16,6 +16,7 @@ internal sealed class MuteIpcServer : IDisposable
     private bool _disposed;
     public Func<Task>? OnToggleMuteRequested { get; set; }
     public Func<bool, Task>? OnSetMuteOnLockRequested { get; set; }
+    public Func<bool>? GetMuteOnLockState { get; set; }
     public MuteIpcServer(
     string pipeName = "LockScreenMuteIpc",
      Func<Task>? onToggleMuteRequested = null,
@@ -74,7 +75,8 @@ internal sealed class MuteIpcServer : IDisposable
                     client = new ClientConnection(
                         server, 
                         () => OnToggleMuteRequested is { } handler ? handler() : Task.CompletedTask,
-                        enabled => OnSetMuteOnLockRequested is { } handler ? handler(enabled) : Task.CompletedTask);
+                        enabled => OnSetMuteOnLockRequested is { } handler ? handler(enabled) : Task.CompletedTask,
+                        () => GetMuteOnLockState?.Invoke() ?? false);
                     client.Enqueue(_currentMuted);
                     _clients.Add(client);
                 }
@@ -154,17 +156,21 @@ internal sealed class MuteIpcServer : IDisposable
         private readonly StreamReader _reader;
         private readonly Func<Task>? _onToggleMuteRequested;
         private readonly Func<bool, Task>? _onSetMuteOnLockRequested;
+        private readonly Func<bool>? _getMuteOnLockState; 
         private readonly Channel<bool> _channel;
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
         private bool _disposed;
 
         public ClientConnection(
             NamedPipeServerStream pipe, 
             Func<Task>? onToggleMuteRequested,
-            Func<bool, Task>? onSetMuteOnLockRequested)
+            Func<bool, Task>? onSetMuteOnLockRequested,
+            Func<bool>? getMuteOnLockState)
         {
             _pipe = pipe;
             _onToggleMuteRequested = onToggleMuteRequested;
             _onSetMuteOnLockRequested = onSetMuteOnLockRequested;
+            _getMuteOnLockState = getMuteOnLockState;
             _writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true) { AutoFlush = true };
             _reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
             _channel = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
@@ -206,6 +212,22 @@ internal sealed class MuteIpcServer : IDisposable
             }
         }
 
+        private async Task WriteLineLockedAsync(string line, CancellationToken stoppingToken)
+        {
+            await _writeLock.WaitAsync(stoppingToken);
+            try
+            {
+                if (!_pipe.IsConnected)
+                    return;
+
+                await _writer.WriteLineAsync(line.AsMemory(), stoppingToken);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+
         private async Task RunWriterAsync(CancellationToken stoppingToken)
         {
             await foreach (bool isMuted in _channel.Reader.ReadAllAsync(stoppingToken))
@@ -214,7 +236,7 @@ internal sealed class MuteIpcServer : IDisposable
                     break;
 
                 string message = isMuted ? "MUTED" : "UNMUTED";
-                await _writer.WriteLineAsync(message.AsMemory(), stoppingToken);
+                await WriteLineLockedAsync(message, stoppingToken);
             }
         }
 
@@ -241,6 +263,12 @@ internal sealed class MuteIpcServer : IDisposable
                     && _onSetMuteOnLockRequested is not null)
                 {
                     await _onSetMuteOnLockRequested(false);
+                }
+                else if (string.Equals(trimmed, "GET_MUTE_ON_LOCK", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool currentMuteOnLock = _getMuteOnLockState?.Invoke() ?? false;
+                    string response = currentMuteOnLock ? "MUTE_ON_LOCK:TRUE" : "MUTE_ON_LOCK:FALSE";
+                    await WriteLineLockedAsync(response, stoppingToken);
                 }
             }
         }

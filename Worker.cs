@@ -188,6 +188,7 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
         _enumerator = new MMDeviceEnumerator();
         _ipcServer.OnToggleMuteRequested = ToggleDefaultEndpointMuteAsync;
         _ipcServer.OnSetMuteOnLockRequested = enabled => { _muteOnLockEnabled = enabled; return Task.CompletedTask; };
+        _ipcServer.GetMuteOnLockState = () => _muteOnLockEnabled;
 
         try
         {
