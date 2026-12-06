@@ -58,7 +58,7 @@ internal static class Program
         private readonly NotifyIcon _trayIcon;
         private readonly ContextMenuStrip _trayMenu;
         private readonly bool _forceMinimizedArg;
-
+        private readonly Icon? _appIcon;
         private bool _exitRequested;
         private bool _updatingUi;
         private bool _startHidden;
@@ -69,7 +69,7 @@ internal static class Program
             _forceMinimizedArg = forceMinimizedArg;
 
             Text = "LockScreenMute Controller";
-            ClientSize = new Size(240, 155);
+            ClientSize = new Size(255, 222);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -77,10 +77,11 @@ internal static class Program
             _trayMenu.Items.Add("Open", null, (_, _) => ShowFromTray());
             _trayMenu.Items.Add("Exit", null, (_, _) => ExitApplication());
 
+            _appIcon = LoadAppIcon();
             _trayIcon = new NotifyIcon
             {
                 Text = "LockScreenMute Controller",
-                Icon = SystemIcons.Application,
+                Icon = _appIcon,
                 ContextMenuStrip = _trayMenu,
                 Visible = true
             };
@@ -132,6 +133,17 @@ internal static class Program
               _trayMenu.Dispose();  
             };
         }
+
+        private static Icon? LoadAppIcon()
+        {
+            string path = Path.Combine(AppContext.BaseDirectory, "app.ico");
+            if (File.Exists(path))
+            {
+                return new Icon(path);
+            }
+            return Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
+        }
+
         protected override void SetVisibleCore(bool value)
         {
             if (_startHidden && value)
