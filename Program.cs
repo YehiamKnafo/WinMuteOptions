@@ -63,7 +63,51 @@ internal static class Program
         private bool _updatingUi;
         private bool _startHidden;
 
+        private async Task RefreshAllStateAsync()
+        {
+            RefreshLocalPreferences();
+            RefreshServiceState();
+            await RefreshMuteOnLockStateAsync();
+        }
 
+    private void RefreshLocalPreferences()
+    {
+        _updatingUi = true;
+        try
+        {
+            using RegistryKey? runKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
+            object? runVal = runKey?.GetValue(AppName);
+            _controllerStartupCheck.Checked = runVal is string s && !string.IsNullOrWhiteSpace(s);
+
+            using RegistryKey? settingsKey = Registry.CurrentUser.OpenSubKey(SettingsKeyPath, writable: false);
+            bool startMinimized = Convert.ToInt32(settingsKey?.GetValue("StartMinimized", 0)) == 1;
+            bool closeToTray = Convert.ToInt32(settingsKey?.GetValue("CloseToTray", 1)) == 1;
+
+            _startMinimizedCheck.Checked = startMinimized;
+            _closeToTrayCheck.Checked = closeToTray;
+        }
+        finally
+        {
+            _updatingUi = false;
+        }
+    }
+
+    private async Task RefreshMuteOnLockStateAsync()
+    {
+        bool serviceRunning = _stopButton.Enabled && !_startButton.Enabled;
+        bool muteOnLock = serviceRunning && await ControllerIpcClient.GetMuteOnLockAsync();
+
+        _updatingUi = true;
+        try
+        {
+            _muteOnLockCheck.Enabled = serviceRunning;
+            _muteOnLockCheck.Checked = muteOnLock;
+        }
+        finally
+        {
+            _updatingUi = false;
+        }
+    }
         public ControllerForm(bool forceMinimizedArg)
         {
             _forceMinimizedArg = forceMinimizedArg;
@@ -107,10 +151,9 @@ internal static class Program
             _closeToTrayCheck.CheckedChanged += OnPreferenceChanged;
 
 
-            Load += (_, _) => 
+            Load += async (_, _)  => 
             {
-                LoadPreferencesAndStartup();
-                RefreshServiceState();
+                await RefreshAllStateAsync();
                 if (_forceMinimizedArg || _startMinimizedCheck.Checked)
                 {
                     _startHidden = true;
@@ -157,13 +200,14 @@ internal static class Program
 
             base.SetVisibleCore(value);
         }
-        private void ShowFromTray()
+        private async void ShowFromTray()
         {
             _startHidden = false;
             ShowInTaskbar = true;
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
+            await RefreshAllStateAsync();
         }
         private void ExitApplication()
         {
@@ -314,73 +358,73 @@ private async Task RunServiceActionAsync(bool start)
         ? ServiceControllerStatus.Running
         : ServiceControllerStatus.Stopped;
 
-    if (!IsElevated())
+    try
     {
-        try
+        if (!IsElevated())
         {
-            string action = start ? "start" : "stop";
-            var elevatePsi = new ProcessStartInfo
+            try
             {
-                FileName = "sc.exe",
-                Arguments = $"{action} {ServiceName}",
-                UseShellExecute = true,
-                Verb = "runas"
-            };
+                string action = start ? "start" : "stop";
+                var elevatePsi = new ProcessStartInfo
+                {
+                    FileName = "sc.exe",
+                    Arguments = $"{action} {ServiceName}",
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
 
-            using var elevatedProcess = Process.Start(elevatePsi);
-            if (elevatedProcess is not null)
+                using var elevatedProcess = Process.Start(elevatePsi);
+                if (elevatedProcess is not null)
+                {
+                    await Task.Run(() =>
+                    {
+                        elevatedProcess.WaitForExit();
+                        WaitForSettle(desiredStatus, TimeSpan.FromSeconds(10));
+                    });
+                }
+            }
+            catch (Win32Exception)
+            {
+                // User cancelled the UAC prompt
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"Elevated {(start ? "start" : "stop")} failed:\n{ex.Message}",
+                    "Service Control", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        else
+        {
+            try
             {
                 await Task.Run(() =>
                 {
-                    elevatedProcess.WaitForExit();
-                    WaitForSettle(desiredStatus, TimeSpan.FromSeconds(10));
+                    using var sc = new ServiceController(ServiceName);
+                    sc.Refresh();
+
+                    if (start && sc.Status == ServiceControllerStatus.Stopped)
+                    {
+                        sc.Start();
+                        sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(10));
+                    }
+                    else if (!start && sc.Status != ServiceControllerStatus.Stopped)
+                    {
+                        sc.Stop();
+                        sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(10));
+                    }
                 });
             }
-        }
-        catch (Win32Exception)
-        {
-            // User cancelled the UAC prompt
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, $"Elevated {(start ? "start" : "stop")} failed:\n{ex.Message}",
-                "Service Control", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-        finally
-        {
-            RefreshServiceState();
-        }
-
-        return;
-    }
-
-    try
-    {
-        await Task.Run(() =>
-        {
-            using var sc = new ServiceController(ServiceName);
-            sc.Refresh();
-
-            if (start && sc.Status == ServiceControllerStatus.Stopped)
+            catch (Exception ex)
             {
-                sc.Start();
-                sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(10));
+                MessageBox.Show(this, $"Failed to {(start ? "start" : "stop")} service:\n{ex.Message}",
+                    "Service Control", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-            else if (!start && sc.Status != ServiceControllerStatus.Stopped)
-            {
-                sc.Stop();
-                sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(10));
-            }
-        });
-    }
-    catch (Exception ex)
-    {
-        MessageBox.Show(this, $"Failed to {(start ? "start" : "stop")} service:\n{ex.Message}",
-            "Service Control", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
     finally
     {
         RefreshServiceState();
+        await RefreshMuteOnLockStateAsync();
     }
 }
 private void OnServiceAutoStartChanged(object? sender, EventArgs e)
