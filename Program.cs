@@ -390,12 +390,12 @@ private void OnServiceAutoStartChanged(object? sender, EventArgs e)
         }
 
 
-        private void OnMuteOnLockChanged(object? sender, EventArgs e)
+        private async void OnMuteOnLockChanged(object? sender, EventArgs e)
         {
             if (_updatingUi) return;
 
             bool muteOnLock = _muteOnLockCheck.Checked;
-            // Placeholder hook: wire this toggle to your named pipe client / config when ready.
+            await ControllerIpcClient.SetMuteOnLockAsync(muteOnLock);
             Debug.WriteLine($"[Controller] MuteOnLock toggled to: {muteOnLock}");
         }
     }
