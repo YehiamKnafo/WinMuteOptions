@@ -12,6 +12,8 @@ internal static class Program
     private const string AppName = "LockScreenMuteController";
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string SettingsKeyPath = @"Software\LockScreenMuteController";
+    private const string InstanceMutexName = @"Local\LockScreenMuteController_SingleInstance";
+    private const string ShowEventName = @"Local\LockScreenMuteController_ShowWindow";
     private static bool IsElevated()
     {
         using var identity = WindowsIdentity.GetCurrent();
@@ -38,10 +40,27 @@ internal static class Program
         }
         return; // Exit the elevated worker process after doing the SCM action
     }
+
+    using var singleInstanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out bool createdNew);
+    if (!createdNew)
+    {
+        try
+        {
+            using var existingShowEvent = EventWaitHandle.OpenExisting(ShowEventName);
+            existingShowEvent.Set();
+        }
+        catch
+        {
+            // Existing instance may be starting up or shutting down
+        }
+        return;
+    }
+
+    using var showEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, ShowEventName);
     bool forceMinimizedArg = args.Contains("--minimized", StringComparer.OrdinalIgnoreCase);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new ControllerForm(forceMinimizedArg));
+        Application.Run(new ControllerForm(forceMinimizedArg, showEvent));
     }
 
     private sealed class ControllerForm : Form
@@ -62,6 +81,7 @@ internal static class Program
         private readonly Icon? _unmutedIcon;
         private readonly Icon? _mutedIcon;
         private readonly CancellationTokenSource _ipcCts = new();
+        private readonly RegisteredWaitHandle _showWaitHandle;
         private bool _exitRequested;
         private bool _updatingUi;
         private bool _startHidden;
@@ -113,9 +133,30 @@ internal static class Program
             _updatingUi = false;
         }
     }
-        public ControllerForm(bool forceMinimizedArg)
+        public ControllerForm(bool forceMinimizedArg, EventWaitHandle showEvent)
         {
             _forceMinimizedArg = forceMinimizedArg;
+            _showWaitHandle = ThreadPool.RegisterWaitForSingleObject(
+                showEvent,
+                (_, timedOut) =>
+                {
+                    if (!timedOut && !IsDisposed && IsHandleCreated)
+                    {
+                        try
+                        {
+                            BeginInvoke(ShowFromTray);
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                        catch (InvalidOperationException)
+                        {
+                        }
+                    }
+                },
+                state: null,
+                millisecondsTimeOutInterval: Timeout.Infinite,
+                executeOnlyOnce: false);
 
             Text = "LockScreenMute Controller";
             ClientSize = new Size(275, 248);
@@ -139,7 +180,7 @@ internal static class Program
                 Visible = true
             };
             _trayIcon.MouseClick += OnTrayIconMouseClick;
-            _trayIcon.DoubleClick += (_, _) => ShowFromTray();
+            _trayIcon.MouseDoubleClick += OnTrayIconMouseDoubleClick;
 
             Controls.AddRange([
                 _statusLabel,
@@ -189,6 +230,7 @@ internal static class Program
                 Hide();
                 return;
               }
+              _showWaitHandle.Unregister(null);
               _ipcCts.Cancel();
               _ipcCts.Dispose();
               _trayIcon.Visible = false;
@@ -296,6 +338,13 @@ internal static class Program
                 return;
 
             await ControllerIpcClient.SendToggleMuteAsync();
+        }
+        private void OnTrayIconMouseDoubleClick(object? sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left || _trayLeftClickMuteCheck.Checked)
+                return;
+
+            ShowFromTray();
         }
         private void LoadPreferencesAndStartup() => RefreshLocalPreferences();
         private void OnPreferenceChanged(object? sender, EventArgs e)
