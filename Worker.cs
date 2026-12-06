@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Text;
+using Microsoft.Win32;
 using NAudio.CoreAudioApi;
 namespace LockScreenMuteService;
 
@@ -78,7 +79,36 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
     private readonly MuteIpcServer _ipcServer = new();
     private readonly object _audioLock = new();
     private MMDeviceEnumerator? _enumerator;
+    private const string ServiceSettingsKeyPath = @"SOFTWARE\LockScreenMuteService";
+    private const string MuteOnLockValueName = "MuteOnLock";
     private bool _muteOnLockEnabled = false;
+
+    private bool LoadMuteOnLockSetting()
+    {
+        try
+        {
+            using RegistryKey? key = Registry.LocalMachine.OpenSubKey(ServiceSettingsKeyPath, writable: false);
+            return Convert.ToInt32(key?.GetValue(MuteOnLockValueName, 0)) == 1;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "unable to load MuteOnLock setting from registry");
+            return false;
+        }
+    }
+
+    private void SaveMuteOnLockSetting(bool enabled)
+    {
+        try
+        {
+            using RegistryKey key = Registry.LocalMachine.CreateSubKey(ServiceSettingsKeyPath, writable: true);
+            key.SetValue(MuteOnLockValueName, enabled ? 1 : 0, RegistryValueKind.DWord);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "unable to persist MuteOnLock setting to registry");
+        }
+    }
     private Task ToggleDefaultEndpointMuteAsync()
     
     {
@@ -186,8 +216,14 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _enumerator = new MMDeviceEnumerator();
+        _muteOnLockEnabled = LoadMuteOnLockSetting();
         _ipcServer.OnToggleMuteRequested = ToggleDefaultEndpointMuteAsync;
-        _ipcServer.OnSetMuteOnLockRequested = enabled => { _muteOnLockEnabled = enabled; return Task.CompletedTask; };
+        _ipcServer.OnSetMuteOnLockRequested = enabled =>
+        {
+            _muteOnLockEnabled = enabled;
+            SaveMuteOnLockSetting(enabled);
+            return Task.CompletedTask;
+        };
         _ipcServer.GetMuteOnLockState = () => _muteOnLockEnabled;
 
         try
