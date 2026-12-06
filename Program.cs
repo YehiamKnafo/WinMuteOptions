@@ -54,11 +54,14 @@ internal static class Program
         private readonly CheckBox _controllerStartupCheck = new() { Text = "Start controller on boot", AutoSize = true, Location = new Point(16, 134) };
         private readonly CheckBox _startMinimizedCheck = new() { Text = "Start minimized to tray", AutoSize = true, Location = new Point(16, 160) };
         private readonly CheckBox _closeToTrayCheck = new() { Text = "Close to tray (uncheck = exit)", AutoSize = true, Location = new Point(16, 186) };
+        private readonly CheckBox _trayLeftClickMuteCheck = new() { Text = "Left-click tray icon to toggle mute", AutoSize = true, Location = new Point(16, 212) };
 
         private readonly NotifyIcon _trayIcon;
         private readonly ContextMenuStrip _trayMenu;
         private readonly bool _forceMinimizedArg;
-        private readonly Icon? _appIcon;
+        private readonly Icon? _unmutedIcon;
+        private readonly Icon? _mutedIcon;
+        private readonly CancellationTokenSource _ipcCts = new();
         private bool _exitRequested;
         private bool _updatingUi;
         private bool _startHidden;
@@ -82,9 +85,11 @@ internal static class Program
             using RegistryKey? settingsKey = Registry.CurrentUser.OpenSubKey(SettingsKeyPath, writable: false);
             bool startMinimized = Convert.ToInt32(settingsKey?.GetValue("StartMinimized", 0)) == 1;
             bool closeToTray = Convert.ToInt32(settingsKey?.GetValue("CloseToTray", 1)) == 1;
+            bool trayLeftClickMute = Convert.ToInt32(settingsKey?.GetValue("TrayClickTogglesMute", 0)) == 1;
 
             _startMinimizedCheck.Checked = startMinimized;
             _closeToTrayCheck.Checked = closeToTray;
+            _trayLeftClickMuteCheck.Checked = trayLeftClickMute;
         }
         finally
         {
@@ -113,7 +118,7 @@ internal static class Program
             _forceMinimizedArg = forceMinimizedArg;
 
             Text = "LockScreenMute Controller";
-            ClientSize = new Size(255, 222);
+            ClientSize = new Size(275, 248);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -121,14 +126,19 @@ internal static class Program
             _trayMenu.Items.Add("Open", null, (_, _) => ShowFromTray());
             _trayMenu.Items.Add("Exit", null, (_, _) => ExitApplication());
 
-            _appIcon = LoadAppIcon();
+            _unmutedIcon = LoadIcon("unmuted.ico")
+                ?? Icon.ExtractAssociatedIcon(Application.ExecutablePath)
+                ?? SystemIcons.Application;
+            _mutedIcon = LoadIcon("muted.ico") ?? _unmutedIcon;
+            Icon = _unmutedIcon;
             _trayIcon = new NotifyIcon
             {
                 Text = "LockScreenMute Controller",
-                Icon = _appIcon,
+                Icon = _unmutedIcon,
                 ContextMenuStrip = _trayMenu,
                 Visible = true
             };
+            _trayIcon.MouseClick += OnTrayIconMouseClick;
             _trayIcon.DoubleClick += (_, _) => ShowFromTray();
 
             Controls.AddRange([
@@ -139,7 +149,8 @@ internal static class Program
                 _muteOnLockCheck,
                 _controllerStartupCheck,
                 _startMinimizedCheck,
-                _closeToTrayCheck
+                _closeToTrayCheck,
+                _trayLeftClickMuteCheck
                 ]);
 
             _startButton.Click += async (_, _) => await RunServiceActionAsync(start: true);
@@ -149,11 +160,18 @@ internal static class Program
             _controllerStartupCheck.CheckedChanged += OnControllerStartupChanged;
             _startMinimizedCheck.CheckedChanged += OnPreferenceChanged;
             _closeToTrayCheck.CheckedChanged += OnPreferenceChanged;
+            _trayLeftClickMuteCheck.CheckedChanged += OnPreferenceChanged;
 
 
             Load += async (_, _)  => 
             {
                 await RefreshAllStateAsync();
+                _ = Task.Run(
+                    () => ControllerIpcClient.ListenForMuteUpdatesAsync(
+                        OnMuteStateReceived,
+                        OnIpcConnectionStateChanged,
+                        _ipcCts.Token),
+                    _ipcCts.Token);
                 if (_forceMinimizedArg || _startMinimizedCheck.Checked)
                 {
                     _startHidden = true;
@@ -171,20 +189,77 @@ internal static class Program
                 Hide();
                 return;
               }
+              _ipcCts.Cancel();
+              _ipcCts.Dispose();
               _trayIcon.Visible = false;
               _trayIcon.Dispose();
-              _trayMenu.Dispose();  
+              _trayMenu.Dispose();
+              if (!ReferenceEquals(_mutedIcon, _unmutedIcon))
+                  _mutedIcon?.Dispose();
+              _unmutedIcon?.Dispose();
             };
         }
 
-        private static Icon? LoadAppIcon()
+        private static Icon? LoadIcon(string fileName)
         {
-            string path = Path.Combine(AppContext.BaseDirectory, "unmuted.ico");
+            string path = Path.Combine(AppContext.BaseDirectory, fileName);
             if (File.Exists(path))
             {
                 return new Icon(path);
             }
-            return Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
+            return null;
+        }
+
+        private void OnMuteStateReceived(bool isMuted)
+        {
+            if (IsDisposed || !IsHandleCreated)
+                return;
+
+            try
+            {
+                BeginInvoke(() => UpdateTrayMuteState(isMuted));
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        private void OnIpcConnectionStateChanged()
+        {
+            if (IsDisposed || !IsHandleCreated)
+                return;
+
+            try
+            {
+                BeginInvoke(async () =>
+                {
+                    if (IsDisposed)
+                        return;
+
+                    RefreshServiceState();
+                    await RefreshMuteOnLockStateAsync();
+                });
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        private void UpdateTrayMuteState(bool isMuted)
+        {
+            if (IsDisposed)
+                return;
+
+            _trayIcon.Icon = isMuted ? _mutedIcon : _unmutedIcon;
+            _trayIcon.Text = isMuted
+                ? "LockScreenMute Controller (Muted)"
+                : "LockScreenMute Controller (Unmuted)";
         }
 
         protected override void SetVisibleCore(bool value)
@@ -215,28 +290,14 @@ internal static class Program
             _trayIcon.Visible = false;
             Close();
         }
-        private void LoadPreferencesAndStartup()
+        private async void OnTrayIconMouseClick(object? sender, MouseEventArgs e)
         {
-            _updatingUi = true;
-            try
-            {
-                using RegistryKey? runKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-                object? runVal = runKey?.GetValue(AppName);
-                _controllerStartupCheck.Checked = runVal is string s && !string.IsNullOrWhiteSpace(s);
+            if (e.Button != MouseButtons.Left || !_trayLeftClickMuteCheck.Checked)
+                return;
 
-                using RegistryKey? settingsKey = Registry.CurrentUser.OpenSubKey(SettingsKeyPath, writable: false);
-                bool startMinimized = Convert.ToInt32(settingsKey?.GetValue("StartMinimized", 0)) == 1;
-                bool closeToTray = Convert.ToInt32(settingsKey?.GetValue("CloseToTray", 1)) == 1;
-
-                _startMinimizedCheck.Checked = startMinimized;
-                _closeToTrayCheck.Checked = closeToTray;
-            }
-            finally
-            {
-                _updatingUi = false;
-                
-            }
+            await ControllerIpcClient.SendToggleMuteAsync();
         }
+        private void LoadPreferencesAndStartup() => RefreshLocalPreferences();
         private void OnPreferenceChanged(object? sender, EventArgs e)
         {
             if (_updatingUi) return;
@@ -246,6 +307,7 @@ internal static class Program
                 using RegistryKey settingsKey = Registry.CurrentUser.CreateSubKey(SettingsKeyPath, writable: true);
                 settingsKey.SetValue("StartMinimized", _startMinimizedCheck.Checked ? 1 : 0, RegistryValueKind.DWord);
                 settingsKey.SetValue("CloseToTray", _closeToTrayCheck.Checked ? 1 : 0, RegistryValueKind.DWord);
+                settingsKey.SetValue("TrayClickTogglesMute", _trayLeftClickMuteCheck.Checked ? 1 : 0, RegistryValueKind.DWord);
             }
             catch (Exception ex)
             {

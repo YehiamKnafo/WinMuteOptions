@@ -9,6 +9,139 @@ internal static class ControllerIpcClient
     public const string DefaultPipeName = "LockScreenMuteIpc";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly SemaphoreSlim ActivePipeWriteLock = new(1, 1);
+    private static StreamWriter? _activeWriter;
+
+    public static async Task ListenForMuteUpdatesAsync(
+        Action<bool> onMuteStateChanged,
+        Action? onConnectionStateChanged,
+        CancellationToken cancellationToken)
+    {
+        bool wasConnected = false;
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await using var client = new NamedPipeClientStream(
+                    ".",
+                    DefaultPipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.Asynchronous);
+
+                await client.ConnectAsync(500, cancellationToken);
+
+                using var reader = new StreamReader(client, Encoding.UTF8, leaveOpen: true);
+                await using var writer = new StreamWriter(client, Utf8NoBom, leaveOpen: true)
+                {
+                    AutoFlush = true
+                };
+
+                await ActivePipeWriteLock.WaitAsync(cancellationToken);
+                try
+                {
+                    _activeWriter = writer;
+                }
+                finally
+                {
+                    ActivePipeWriteLock.Release();
+                }
+
+                wasConnected = true;
+                onConnectionStateChanged?.Invoke();
+
+                try
+                {
+                    while (!cancellationToken.IsCancellationRequested && client.IsConnected)
+                    {
+                        string? line = await reader.ReadLineAsync(cancellationToken);
+                        if (line is null)
+                            break;
+
+                        string trimmed = line.Trim();
+                        if (string.Equals(trimmed, "MUTED", StringComparison.OrdinalIgnoreCase))
+                            onMuteStateChanged(true);
+                        else if (string.Equals(trimmed, "UNMUTED", StringComparison.OrdinalIgnoreCase))
+                            onMuteStateChanged(false);
+                    }
+                }
+                finally
+                {
+                    await ActivePipeWriteLock.WaitAsync(CancellationToken.None);
+                    try
+                    {
+                        if (ReferenceEquals(_activeWriter, writer))
+                            _activeWriter = null;
+                    }
+                    finally
+                    {
+                        ActivePipeWriteLock.Release();
+                    }
+                }
+
+                if (wasConnected)
+                {
+                    wasConnected = false;
+                    onConnectionStateChanged?.Invoke();
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                if (wasConnected)
+                {
+                    wasConnected = false;
+                    onConnectionStateChanged?.Invoke();
+                }
+
+                try
+                {
+                    await Task.Delay(1000, cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    public static async Task<bool> SendToggleMuteAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await ActivePipeWriteLock.WaitAsync(cancellationToken);
+            try
+            {
+                if (_activeWriter is not null)
+                {
+                    await _activeWriter.WriteLineAsync("TOGGLE_MUTE".AsMemory(), cancellationToken);
+                    return true;
+                }
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                _activeWriter = null;
+            }
+            finally
+            {
+                ActivePipeWriteLock.Release();
+            }
+
+            return await SendLineAsync("TOGGLE_MUTE", DefaultPipeName, 500, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
     public static async Task<bool> GetMuteOnLockAsync(CancellationToken cancellationToken = default)
     {
         try
