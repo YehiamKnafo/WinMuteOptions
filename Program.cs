@@ -179,7 +179,7 @@ internal static class Program
 
         private static Icon? LoadAppIcon()
         {
-            string path = Path.Combine(AppContext.BaseDirectory, "app.ico");
+            string path = Path.Combine(AppContext.BaseDirectory, "unmuted.ico");
             if (File.Exists(path))
             {
                 return new Icon(path);

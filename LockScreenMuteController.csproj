@@ -4,7 +4,7 @@
     <TargetFramework>net11.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationIcon>unmuted.ico</ApplicationIcon>
 
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
