@@ -1,1 +1,7 @@
+<<<<<<< HEAD
 ps.ps1
+=======
+/obj
+/bin
+LockScreenMuteController/
+>>>>>>> controller/main
