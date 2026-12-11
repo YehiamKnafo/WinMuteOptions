@@ -1,0 +1,10 @@
+/obj
+/bin
+/LockScreenMuteService
+LockScreenMuteController/
+/LockScreenMute
+[Bb]in/
+[Oo]bj/
+tracelog.ps1
+iconCreation.cs
+ps.ps1
