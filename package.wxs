@@ -1,0 +1,442 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Root WiX v4 XML element. Everything inside defines one MSI installer package.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <!--
+    BUILD-TIME SOURCE PATHS (WHAT TO PACK into the MSI, NOT where files go after install):
+    These preprocessor variables point to the local `dotnet publish` output folders on your build machine.
+    For example, running `LockScreenMuteService\prod_script.ps1` publishes into
+    `LockScreenMuteService\LockScreenMuteService`.
+    You can edit these paths here or override them at build time with:
+      wix build package.wxs -arch x64 -d ServicePublishDir=...
+  -->
+  <?define ServicePublishDir = "LockScreenMuteService\LockScreenMuteService" ?>
+  <?define ControllerPublishDir = "LockScreenMuteController\LockScreenMuteController" ?>
+  <?define OverlayPublishDir = "LockScreenMute\LockScreenMute" ?>
+
+  <!--
+    Top-level MSI package metadata: product name, publisher, version, UpgradeCode GUID
+    (must stay the same across versions so upgrades work), and perMachine scope (installs for all users).
+  -->
+  <Package
+    Name="WinMuteOptions"
+    Manufacturer="Yehiam Knafo"
+    Version="1.0.0.0"
+    UpgradeCode="A9C47AED-BF22-4959-B9ED-CA64BAF46600"
+    Scope="perMachine">
+
+    <!-- Handles upgrades automatically (replaces older installs with same UpgradeCode, blocks downgrades) -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <!-- Embeds all packed files inside the .msi itself so you get a single standalone installer file -->
+    <MediaTemplate EmbedCab="yes" />
+
+    <!--
+      INSTALL-TIME DESTINATION FOLDERS (WHERE files will end up on the user's PC):
+      Maps to:
+        C:\Program Files\WinMuteOptions\Service
+        C:\Program Files\WinMuteOptions\Controller
+        C:\Program Files\WinMuteOptions\Overlay
+      (Matches Worker.cs and prod_script.ps1)
+    -->
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="WinMuteOptions">
+        <Directory Id="ServiceFolder" Name="Service" />
+        <Directory Id="ControllerFolder" Name="Controller" />
+        <Directory Id="OverlayFolder" Name="Overlay" />
+      </Directory>
+    </StandardDirectory>
+
+    <!--
+      INSTALL-TIME START MENU FOLDER:
+      Creates a "WinMuteOptions" folder in the All-Users Start Menu for shortcuts.
+    -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="WinMuteOptions" />
+    </StandardDirectory>
+
+    <!-- Desktop folder (resolved dynamically by Windows even if moved to another drive) -->
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Default Finish-page checkbox states ("1" = checked by default) -->
+    <Property Id="LAUNCHAPP" Value="1" />
+    <Property Id="CREATEDESKTOPSHORTCUT" Value="1" />
+
+    <!-- Required by MSI validation (ICE20) for the FilesInUse dialog ListBox -->
+    <EnsureTable Id="ListBox" />
+
+    <!-- Links the custom wizard UI (Welcome, Maintenance, Progress, and 2-checkbox Finish page) -->
+    <UIRef Id="WinMuteOptionsUI" />
+
+    <!--
+      POST-INSTALL & UNINSTALL CUSTOM ACTIONS:
+      1. CreateDesktopShortcutAction: runs WinMuteOptions.exe unelevated to create WinMuteOptions.lnk
+         in the user's real Desktop folder (handles Desktop moved to another drive).
+      2. LaunchControllerAction: asks Windows Explorer to launch WinMuteOptions.exe so it ALWAYS
+         starts unelevated in the user's desktop session.
+      3. RemoveDesktopShortcutAction: deletes the user's desktop shortcut on real uninstall.
+    -->
+    <CustomAction Id="CreateDesktopShortcutAction"
+                  FileRef="ControllerExe"
+                  ExeCommand="--create-desktop-shortcut"
+                  Execute="immediate"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <CustomAction Id="LaunchControllerAction"
+                  Directory="ControllerFolder"
+                  ExeCommand='[WindowsFolder]explorer.exe "[ControllerFolder]WinMuteOptions.exe"'
+                  Execute="immediate"
+                  Impersonate="yes"
+                  Return="asyncNoWait" />
+
+    <CustomAction Id="RemoveDesktopShortcutAction"
+                  FileRef="ControllerExe"
+                  ExeCommand="--remove-desktop-shortcut"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <!-- Runs desktop shortcut cleanup before RemoveFiles on a real uninstall (not upgrades) -->
+    <InstallExecuteSequence>
+      <Custom Action="RemoveDesktopShortcutAction"
+              Before="RemoveFiles"
+              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+
+    <!--
+      INSTALLATION FEATURE LIST:
+      Every ComponentGroup you want the MSI to actually install must be referenced inside a <Feature>.
+    -->
+    <Feature Id="MainFeature" Title="WinMuteOptions" Level="1">
+      <ComponentGroupRef Id="ServiceComponents" />
+      <ComponentGroupRef Id="ControllerComponents" />
+      <ComponentGroupRef Id="OverlayComponents" />
+    </Feature>
+  </Package>
+
+  <!--
+    FRAGMENT 1: Windows Service
+    Reusable block defining what gets packed from ServicePublishDir into ServiceFolder.
+  -->
+  <Fragment>
+    <!-- Groups all Service files and targets them to ServiceFolder (C:\Program Files\WinMuteOptions\Service) -->
+    <ComponentGroup Id="ServiceComponents" Directory="ServiceFolder">
+      <!-- Dedicated component for the service EXE + its Windows Service registration/control rules -->
+      <Component Id="ServiceExecutableComponent">
+        <!-- Packs the service executable from ServicePublishDir and marks it as this component's KeyPath -->
+        <File Id="ServiceExe"
+              Source="$(var.ServicePublishDir)\WinMuteOptionsService.exe"
+              KeyPath="yes" />
+
+        <!-- Registers the EXE as a Windows Service (auto-start at boot under LocalSystem) -->
+    <ServiceInstall Id="WinMuteOptionsServiceInstall"
+                    Type="ownProcess"
+                    Name="WinMuteOptionsService"
+                    DisplayName="WinMuteOptionsService"
+                    Description="Mutes audio on lock and manages the lock-screen overlay."
+                    Start="demand"
+                    Account="LocalSystem"
+                    ErrorControl="normal" />
+
+    <ServiceControl Id="WinMuteOptionsServiceControl"
+                    Name="WinMuteOptionsService"
+                    Stop="both"
+                    Remove="uninstall"
+                    Wait="yes" />
+      </Component>
+    <Component Id="ServiceRegCleanupComponent" 
+              Directory="ServiceFolder" 
+              Condition="NOT UPGRADINGPRODUCTCODE">
+
+      <RegistryValue Root="HKLM"
+                     Key="SOFTWARE\WinMuteOptionsService"
+                     Name="Installed"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+
+      <RemoveRegistryKey Id="RemoveServiceRegKey"
+                         Root="HKLM"
+                         Key="SOFTWARE\WinMuteOptionsService"
+                         Action="removeOnUninstall" />
+    </Component>
+
+    <!-- 2. Per-user cleanup (HKCU) -->
+    <Component Id="ControllerRegCleanupComponent"
+              Directory="ApplicationProgramsFolder"
+              Condition="NOT UPGRADINGPRODUCTCODE">
+
+      <RegistryValue Root="HKCU"
+                     Key="Software\WinMuteOptions"
+                     Name="Installed"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+
+      <RemoveRegistryKey Id="RemoveControllerRegKey"
+                         Root="HKCU"
+                         Key="Software\WinMuteOptions"
+                         Action="removeOnUninstall" />
+    </Component>
+
+
+      <!-- Automatically packs all other published files (DLLs, configs, runtime) except the EXE above and .pdb symbols -->
+      <Files Include="$(var.ServicePublishDir)\**">
+        <Exclude Files="$(var.ServicePublishDir)\WinMuteOptionsService.exe" />
+        <Exclude Files="$(var.ServicePublishDir)\**\*.pdb" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+
+  <!--
+    FRAGMENT 2: Tray Controller GUI
+    Reusable block defining what gets packed from ControllerPublishDir into ControllerFolder.
+  -->
+  <Fragment>
+    <!-- Groups all Controller files and targets them to ControllerFolder (C:\Program Files\WinMuteOptions\Controller) -->
+    <ComponentGroup Id="ControllerComponents" Directory="ControllerFolder">
+      <!-- Dedicated component for WinMuteOptions.exe, its Start Menu shortcut, and Start Menu cleanup -->
+      <Component Id="ControllerExecutableComponent">
+        <!-- Packs WinMuteOptions.exe from ControllerPublishDir and attaches a Start Menu shortcut to it -->
+        <File Id="ControllerExe"
+              Source="$(var.ControllerPublishDir)\WinMuteOptions.exe"
+              KeyPath="yes">
+          <!-- Creates the Start Menu shortcut inside ApplicationProgramsFolder pointing to WinMuteOptions.exe -->
+          <Shortcut Id="ControllerStartMenuShortcut"
+                    Directory="ApplicationProgramsFolder"
+                    Name="WinMuteOptions"
+                    Description="Manage LockScreenMute service and tray settings"
+                    WorkingDirectory="ControllerFolder"
+                    Advertise="yes" />
+        </File>
+        <!-- Removes the empty Start Menu "WinMuteOptions" folder when uninstalling -->
+        <RemoveFolder Id="RemoveStartMenuFolder"
+                      Directory="ApplicationProgramsFolder"
+                      On="uninstall" />
+        <!-- Also removes any shortcut in Public Desktop (DesktopFolder) on uninstall -->
+        <RemoveFile Id="RemovePublicDesktopShortcut"
+                    Directory="DesktopFolder"
+                    Name="WinMuteOptions.lnk"
+                    On="uninstall" />
+      </Component>
+
+      <!-- Automatically packs all remaining published files (.ico icons, DLLs, etc.) except the EXE above and .pdb files -->
+      <Files Include="$(var.ControllerPublishDir)\**">
+        <Exclude Files="$(var.ControllerPublishDir)\WinMuteOptions.exe" />
+        <Exclude Files="$(var.ControllerPublishDir)\**\*.pdb" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+
+  <!--
+    FRAGMENT 3: Lock-Screen Overlay
+    Reusable block defining what gets packed from OverlayPublishDir into OverlayFolder.
+  -->
+  <Fragment>
+    <!-- Groups all Overlay files and targets them to OverlayFolder (C:\Program Files\WinMuteOptions\Overlay) -->
+    <ComponentGroup Id="OverlayComponents" Directory="OverlayFolder">
+      <!-- Automatically packs all published Overlay files (Overlay.exe + dependencies), excluding .pdb debug files -->
+      <Files Include="$(var.OverlayPublishDir)\**">
+        <Exclude Files="$(var.OverlayPublishDir)\**\*.pdb" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+
+  <!--
+    FRAGMENT 4: Custom Installer Wizard UI
+    Provides Welcome, Maintenance (Repair/Uninstall), Progress, standard error/file-in-use dialogs,
+    and a custom Finish page (ExitDialog) with two checkboxes:
+      1. Launch WinMuteOptions now (unelevated via explorer.exe)
+      2. Create a desktop shortcut
+  -->
+  <Fragment>
+    <Property Id="DefaultUIFont" Value="DlgFont8" />
+    <Property Id="ErrorDialog" Value="ErrorDlg" />
+
+    <UI Id="WinMuteOptionsUI">
+      <TextStyle Id="DlgFont8" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="DlgTitleFont" FaceName="Tahoma" Size="10" Bold="yes" />
+
+      <!-- Fresh install welcome screen -->
+      <Dialog Id="WelcomeDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}Welcome to [ProductName] Setup" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="20" Y="65" Width="330" Height="60" Transparent="yes" NoPrefix="yes" Text="Setup will install [ProductName] (Windows service, tray controller, and lock-screen overlay) on your computer.&#13;&#10;&#13;&#10;Click Install to continue, or Cancel to exit Setup." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="Install">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- Shown if user runs the MSI again while already installed -->
+      <Dialog Id="MaintenanceDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}Manage [ProductName]" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="20" Y="65" Width="330" Height="40" Transparent="yes" NoPrefix="yes" Text="[ProductName] is already installed. Choose Repair to reinstall files, or Uninstall to remove it." />
+        <Control Id="Repair" Type="PushButton" X="168" Y="243" Width="56" Height="17" Text="Repair">
+          <Publish Property="REINSTALL" Value="ALL" />
+          <Publish Property="REINSTALLMODE" Value="omus" />
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Uninstall" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="Uninstall">
+          <Publish Property="REMOVE" Value="ALL" />
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+      </Dialog>
+
+      <!-- Confirmation popup when user clicks Cancel -->
+      <Dialog Id="CancelDlg" Width="260" Height="85" Title="[ProductName] Setup">
+        <Control Id="Text" Type="Text" X="20" Y="15" Width="220" Height="30" Text="Are you sure you want to cancel [ProductName] Setup?" />
+        <Control Id="Yes" Type="PushButton" X="72" Y="57" Width="56" Height="17" Text="Yes">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+        <Control Id="No" Type="PushButton" X="132" Y="57" Width="56" Height="17" Default="yes" Cancel="yes" Text="No">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <!-- Live installation progress screen -->
+      <Dialog Id="ProgressDlg" Width="370" Height="270" Title="[ProductName] Setup" Modeless="yes">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}Installing [ProductName]" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="StatusLabel" Type="Text" X="20" Y="75" Width="60" Height="15" Text="Status:" />
+        <Control Id="ActionText" Type="Text" X="80" Y="75" Width="270" Height="15" Transparent="yes" NoPrefix="yes">
+          <Subscribe Event="ActionText" Attribute="Text" />
+        </Control>
+        <Control Id="ProgressBar" Type="ProgressBar" X="20" Y="105" Width="330" Height="15" ProgressBlocks="yes" Text="Progress">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- Custom Finish page with 2 checkboxes: Launch app now + Create desktop shortcut -->
+      <Dialog Id="ExitDialog" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}[ProductName] Setup Complete" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="20" Y="65" Width="330" Height="30" Transparent="yes" NoPrefix="yes" Text="Setup has finished. Click Finish to close the installer." />
+
+        <Control Id="LaunchAppCheckBox"
+                 Type="CheckBox"
+                 X="20" Y="115" Width="320" Height="18"
+                 Property="LAUNCHAPP"
+                 CheckBoxValue="1"
+                 Text="Launch WinMuteOptions now"
+                 Hidden="yes"
+                 ShowCondition="NOT REMOVE" />
+
+        <Control Id="DesktopShortcutCheckBox"
+                 Type="CheckBox"
+                 X="20" Y="140" Width="320" Height="18"
+                 Property="CREATEDESKTOPSHORTCUT"
+                 CheckBoxValue="1"
+                 Text="Create a desktop shortcut"
+                 Hidden="yes"
+                 ShowCondition="NOT REMOVE" />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="DoAction" Value="CreateDesktopShortcutAction" Order="1" Condition='CREATEDESKTOPSHORTCUT = "1" AND NOT REMOVE' />
+          <Publish Event="DoAction" Value="LaunchControllerAction" Order="2" Condition='LAUNCHAPP = "1" AND NOT REMOVE' />
+          <Publish Event="EndDialog" Value="Return" Order="999" />
+        </Control>
+      </Dialog>
+
+      <!-- Shown if installation fails unexpectedly -->
+      <Dialog Id="FatalError" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}[ProductName] Setup Ended Prematurely" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="20" Y="65" Width="330" Height="50" Transparent="yes" NoPrefix="yes" Text="[ProductName] Setup ended prematurely because of an error. Your system has not been modified." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- Shown if user cancels installation -->
+      <Dialog Id="UserExit" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}[ProductName] Setup Was Interrupted" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="20" Y="65" Width="330" Height="50" Transparent="yes" NoPrefix="yes" Text="[ProductName] Setup was interrupted. Your system has not been modified." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- Standard dialog shown when files are locked by running processes -->
+      <Dialog Id="FilesInUse" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}Files in Use" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="20" Y="55" Width="330" Height="30" Text="The following applications are using files that need to be updated by this setup. Close them and click Retry." />
+        <Control Id="List" Type="ListBox" X="20" Y="90" Width="330" Height="130" Property="FileInUseProcess" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Retry" Type="PushButton" X="168" Y="243" Width="56" Height="17" Default="yes" Text="Retry">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="Ignore" Type="PushButton" X="236" Y="243" Width="56" Height="17" Text="Ignore">
+          <Publish Event="EndDialog" Value="Ignore" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Exit">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- Standard Windows Installer error prompt dialog -->
+      <Dialog Id="ErrorDlg" ErrorDialog="yes" Width="270" Height="105" Title="[ProductName] Setup">
+        <Control Id="ErrorText" Type="Text" X="20" Y="15" Width="230" Height="55" NoPrefix="yes" Text="Information text" />
+        <Control Id="Y" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Yes">
+          <Publish Event="EndDialog" Value="ErrorYes" />
+        </Control>
+        <Control Id="N" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="No">
+          <Publish Event="EndDialog" Value="ErrorNo" />
+        </Control>
+        <Control Id="O" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="OK">
+          <Publish Event="EndDialog" Value="ErrorOk" />
+        </Control>
+        <Control Id="C" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Cancel">
+          <Publish Event="EndDialog" Value="ErrorCancel" />
+        </Control>
+        <Control Id="R" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Retry">
+          <Publish Event="EndDialog" Value="ErrorRetry" />
+        </Control>
+        <Control Id="I" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Ignore">
+          <Publish Event="EndDialog" Value="ErrorIgnore" />
+        </Control>
+        <Control Id="A" Type="PushButton" X="100" Y="80" Width="56" Height="17" Text="Abort">
+          <Publish Event="EndDialog" Value="ErrorAbort" />
+        </Control>
+      </Dialog>
+
+      <!-- UI flow for normal interactive installs, repairs, and uninstalls -->
+      <InstallUISequence>
+        <Show Dialog="WelcomeDlg" After="CostFinalize" Condition="NOT Installed" />
+        <Show Dialog="MaintenanceDlg" After="CostFinalize" Condition="Installed" />
+        <Show Dialog="ProgressDlg" Before="ExecuteAction" />
+        <Show Dialog="ExitDialog" OnExit="success" />
+        <Show Dialog="UserExit" OnExit="cancel" />
+        <Show Dialog="FatalError" OnExit="error" />
+      </InstallUISequence>
+
+      <!-- Required by ICE20 for administrative installs -->
+      <AdminUISequence>
+        <Show Dialog="ExitDialog" OnExit="success" />
+        <Show Dialog="UserExit" OnExit="cancel" />
+        <Show Dialog="FatalError" OnExit="error" />
+      </AdminUISequence>
+    </UI>
+  </Fragment>
+
+</Wix>
