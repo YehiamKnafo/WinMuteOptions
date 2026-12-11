@@ -9,6 +9,7 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>Overlay</AssemblyName>
   </PropertyGroup>
 
   <ItemGroup>
