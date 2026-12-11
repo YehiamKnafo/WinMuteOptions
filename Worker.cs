@@ -71,15 +71,15 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
     //on test - 
     // @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
     //on prod - 
-    // @"C:\Program Files\LockScreenMute\LockScreenMute\LockScreenMute.exe";
-    private readonly string _overlayExePath = @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
+    // @"C:\Program Files\WinMuteOptions\Overlay\Overlay.exe";
+    private readonly string _overlayExePath = @"C:\Program Files\WinMuteOptions\Overlay\Overlay.exe";
     private Process? _winlogonOverlay;
     private Process? _defaultOverlay;
     private uint? _activeOverlaySessionId;
     private readonly MuteIpcServer _ipcServer = new();
     private readonly object _audioLock = new();
     private MMDeviceEnumerator? _enumerator;
-    private const string ServiceSettingsKeyPath = @"SOFTWARE\LockScreenMuteService";
+    private const string ServiceSettingsKeyPath = @"SOFTWARE\WinMuteOptionsService";
     private const string MuteOnLockValueName = "MuteOnLock";
     private bool _muteOnLockEnabled = false;
 

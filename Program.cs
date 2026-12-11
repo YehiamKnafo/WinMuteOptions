@@ -6,7 +6,7 @@ using Microsoft.Extensions.Options;
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddWindowsService(options =>
 {
-   options.ServiceName = "LockScreenMuteService";
+   options.ServiceName = "WinMuteOptionsService";
 });
 builder.Services.AddSingleton<SessionLockTracker>();
 if (WindowsServiceHelpers.IsWindowsService())
