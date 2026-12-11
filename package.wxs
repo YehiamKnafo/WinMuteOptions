@@ -12,9 +12,9 @@
     You can edit these paths here or override them at build time with:
       wix build package.wxs -arch x64 -d ServicePublishDir=...
   -->
-  <?define ServicePublishDir = "LockScreenMuteService\LockScreenMuteService" ?>
-  <?define ControllerPublishDir = "LockScreenMuteController\LockScreenMuteController" ?>
-  <?define OverlayPublishDir = "LockScreenMute\LockScreenMute" ?>
+  <?define ServicePublishDir = "Service\LockScreenMuteService" ?>
+  <?define ControllerPublishDir = "controller\LockScreenMuteController" ?>
+  <?define OverlayPublishDir = "Overlay\LockScreenMute" ?>
 
   <!--
     Top-level MSI package metadata: product name, publisher, version, UpgradeCode GUID
