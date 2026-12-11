@@ -5,9 +5,9 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>unmuted.ico</ApplicationIcon>
-
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>WinMuteOptions</AssemblyName>
   </PropertyGroup>
 
   <ItemGroup>

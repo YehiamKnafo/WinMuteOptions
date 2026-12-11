@@ -8,11 +8,11 @@ namespace LockScreenMuteController;
 
 internal static class Program
 {
-    private const string ServiceName = "LockScreenMuteService";
-    private const string AppName = "LockScreenMuteController";
+    private const string ServiceName = "WinMuteOptionsService";
+    private const string AppName = "WinMuteOptions";
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string SettingsKeyPath = @"Software\LockScreenMuteController";
-    private const string ServiceSettingsKeyPath = @"SOFTWARE\LockScreenMuteService";
+    private const string SettingsKeyPath = @"Software\WinMuteOptions";
+    private const string ServiceSettingsKeyPath = @"SOFTWARE\WinMuteOptionsService";
     private const string InstanceMutexName = @"Local\LockScreenMuteController_SingleInstance";
     private const string ShowEventName = @"Local\LockScreenMuteController_ShowWindow";
     private static bool IsElevated()
@@ -25,22 +25,54 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Length > 0)
+        {
+            if (args[0] == "--create-desktop-shortcut")
+            {
+                CreateDesktopShortcut();
+                return;
+            }
+            if (args[0] == "--remove-desktop-shortcut")
+            {
+                RemoveDesktopShortcut();
+                return;
+            }
+        }
+
         // In Main():
-    if (args.Length > 0 && IsElevated())
-    {
-        using var sc = new ServiceController(ServiceName);
-        if (args[0] == "--start" && sc.Status == ServiceControllerStatus.Stopped)
+        if (args.Length > 0 && IsElevated())
         {
-            sc.Start();
-            sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(10));
+            try
+            {
+                if (args[0] is "--start" or "--stop")
+                {
+                    using var sc = new ServiceController(ServiceName);
+                    if (args[0] == "--start" && sc.Status == ServiceControllerStatus.Stopped)
+                    {
+                        sc.Start();
+                        sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(10));
+                    }
+                    else if (args[0] == "--stop" && sc.Status != ServiceControllerStatus.Stopped)
+                    {
+                        sc.Stop();
+                        sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(10));
+                    }
+                }
+                else if (args[0] == "--autostart-on")
+                {
+                    ServiceConfigNative.SetAutomaticStart(ServiceName, automatic: true);
+                }
+                else if (args[0] == "--autostart-off")
+                {
+                    ServiceConfigNative.SetAutomaticStart(ServiceName, automatic: false);
+                }
+            }
+            catch
+            {
+                Environment.ExitCode = 1;
+            }
+            return; // Exit the elevated worker process after doing the SCM action
         }
-        else if (args[0] == "--stop" && sc.Status != ServiceControllerStatus.Stopped)
-        {
-            sc.Stop();
-            sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(10));
-        }
-        return; // Exit the elevated worker process after doing the SCM action
-    }
 
     using var singleInstanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out bool createdNew);
     if (!createdNew)
@@ -62,6 +94,83 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new ControllerForm(forceMinimizedArg, showEvent));
+    }
+
+    private static string GetDesktopShortcutPath()
+    {
+        string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        return Path.Combine(desktopDir, $"{AppName}.lnk");
+    }
+
+    private static void CreateDesktopShortcut()
+    {
+        try
+        {
+            Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType is null) return;
+
+            object? shell = Activator.CreateInstance(shellType);
+            if (shell is null) return;
+
+            try
+            {
+                string shortcutPath = GetDesktopShortcutPath();
+                object? shortcut = shellType.InvokeMember(
+                    "CreateShortcut",
+                    System.Reflection.BindingFlags.InvokeMethod,
+                    null,
+                    shell,
+                    new object[] { shortcutPath });
+
+                if (shortcut is null) return;
+
+                try
+                {
+                    Type shortcutType = shortcut.GetType();
+                    string exePath = Application.ExecutablePath;
+                    string? workDir = Path.GetDirectoryName(exePath);
+
+                    shortcutType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { exePath });
+                    if (!string.IsNullOrEmpty(workDir))
+                    {
+                        shortcutType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { workDir });
+                    }
+                    shortcutType.InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { $"{exePath},0" });
+                    shortcutType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { "Manage WinMuteOptions service and tray settings" });
+                    shortcutType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
+                }
+                finally
+                {
+                    if (Marshal.IsComObject(shortcut))
+                        Marshal.ReleaseComObject(shortcut);
+                }
+            }
+            finally
+            {
+                if (Marshal.IsComObject(shell))
+                    Marshal.ReleaseComObject(shell);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[Controller] CreateDesktopShortcut failed: {ex}");
+        }
+    }
+
+    private static void RemoveDesktopShortcut()
+    {
+        try
+        {
+            string shortcutPath = GetDesktopShortcutPath();
+            if (File.Exists(shortcutPath))
+            {
+                File.Delete(shortcutPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[Controller] RemoveDesktopShortcut failed: {ex}");
+        }
     }
 
     private sealed class ControllerForm : Form
@@ -553,20 +662,54 @@ private async Task RunServiceActionAsync(bool start)
         await RefreshMuteOnLockStateAsync();
     }
 }
-private void OnServiceAutoStartChanged(object? sender, EventArgs e)
+private async void OnServiceAutoStartChanged(object? sender, EventArgs e)
         {
             if (_updatingUi) return;
 
             bool enableAuto = _serviceAutoStartCheck.Checked;
+            _serviceAutoStartCheck.Enabled = false;
             try
             {
-                ServiceConfigNative.SetAutomaticStart(ServiceName, enableAuto);
-                RefreshServiceState();
+                if (!IsElevated())
+                {
+                    try
+                    {
+                        var elevatePsi = new ProcessStartInfo
+                        {
+                            FileName = Application.ExecutablePath,
+                            Arguments = enableAuto ? "--autostart-on" : "--autostart-off",
+                            UseShellExecute = true,
+                            Verb = "runas"
+                        };
+
+                        using var elevatedProcess = Process.Start(elevatePsi);
+                        if (elevatedProcess is not null)
+                        {
+                            await Task.Run(() => elevatedProcess.WaitForExit());
+                            if (elevatedProcess.ExitCode != 0)
+                            {
+                                MessageBox.Show(this, "Could not update startup mode.",
+                                    "Service Auto-Start", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }
+                        }
+                    }
+                    catch (Win32Exception)
+                    {
+                        // User cancelled the UAC prompt
+                    }
+                }
+                else
+                {
+                    await Task.Run(() => ServiceConfigNative.SetAutomaticStart(ServiceName, enableAuto));
+                }
             }
             catch (Exception ex)
             {
                 MessageBox.Show(this, $"Could not update startup mode:\n{ex.Message}",
                     "Service Auto-Start", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
                 RefreshServiceState();
             }
         }
