@@ -72,7 +72,8 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
     // @"C:\Program Files\LockScreenMute\LockScreenMute.exe";
     //on prod - 
     // @"C:\Program Files\WinMuteOptions\Overlay\Overlay.exe";
-    private readonly string _overlayExePath = @"C:\Program Files\WinMuteOptions\Overlay\Overlay.exe";
+     private readonly string _overlayExePath = Path.GetFullPath(
+        Path.Combine(AppContext.BaseDirectory, "..", "Overlay", "Overlay.exe"));
     private Process? _winlogonOverlay;
     private Process? _defaultOverlay;
     private uint? _activeOverlaySessionId;
