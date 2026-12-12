@@ -12,8 +12,9 @@ Application.EnableVisualStyles();
 Application.SetCompatibleTextRenderingDefault(false);
 
 bool isMuted = args.Contains("--muted", StringComparer.OrdinalIgnoreCase);
+bool isDesktopOverlay = args.Contains("desktop", StringComparer.OrdinalIgnoreCase);
 
-using var overlay = new OverlayWindow(isMuted);
+using var overlay = new OverlayWindow(isMuted, isDesktopOverlay);
 using var cts = new CancellationTokenSource();
 overlay.FormClosed += (_, _) => cts.Cancel();
 overlay.Load += (_, _) =>
@@ -57,12 +58,14 @@ internal sealed class OverlayWindow : Form
     private const byte AC_SRC_ALPHA = 0x01;
     private const int ULW_ALPHA = 0x00000002;
 
-    private const int BaseIconSizeDip = 40;
+    private const int BaseHelloIconSizeDip = 40;
+    private const int BaseCurtainIconSizeDip = 32;
     private const float BaseCornerRadiusDip = 6f;
     private const int BaseGapDip = 6;
 
     private Rectangle _screenBounds;
     private uint _currentDpi;
+    private int _baseIconSizeDip;
     private int _size;
     private Point _lockCurtainLocation;
     private Point _windowsHelloLocation;
@@ -211,11 +214,12 @@ internal sealed class OverlayWindow : Form
 
         base.Dispose(disposing);
     }
-    public OverlayWindow(bool initialMuted)
+    public OverlayWindow(bool initialMuted, bool isDesktopOverlay)
     {
         _screenBounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
         _currentDpi = NativeMethods.GetMonitorDpi(IntPtr.Zero);
-        _size = ScaleDip(BaseIconSizeDip, _currentDpi);
+        _baseIconSizeDip = isDesktopOverlay ? BaseCurtainIconSizeDip : BaseHelloIconSizeDip;
+        _size = ScaleDip(_baseIconSizeDip, _currentDpi);
         _iconBounds = new Rectangle(0, 0, _size, _size);
         _isMuted = initialMuted;
         _desiredMuted = initialMuted ? 1 : 0;
@@ -271,24 +275,25 @@ internal sealed class OverlayWindow : Form
         return new GlyphBitmaps(normal, hover, pressed);
     }
 
-    private bool EnsureMetricsForTarget(IntPtr hwnd)
+    private bool EnsureMetricsForTarget(IntPtr hwnd, int targetBaseIconSizeDip)
     {
         Rectangle targetBounds = hwnd != IntPtr.Zero
             ? Screen.FromHandle(hwnd).Bounds
             : (Screen.PrimaryScreen?.Bounds ?? _screenBounds);
         uint targetDpi = NativeMethods.GetMonitorDpi(hwnd != IntPtr.Zero ? hwnd : Handle);
 
-        if (targetBounds == _screenBounds && targetDpi == _currentDpi)
+        if (targetBounds == _screenBounds && targetDpi == _currentDpi && targetBaseIconSizeDip == _baseIconSizeDip)
             return false;
 
         _screenBounds = targetBounds;
         _uiaAnchorLocation = null;
         _lastUiaProbeTick = 0;
 
-        if (targetDpi != _currentDpi)
+        if (targetDpi != _currentDpi || targetBaseIconSizeDip != _baseIconSizeDip)
         {
             _currentDpi = targetDpi;
-            _size = ScaleDip(BaseIconSizeDip, targetDpi);
+            _baseIconSizeDip = targetBaseIconSizeDip;
+            _size = ScaleDip(targetBaseIconSizeDip, targetDpi);
             _iconBounds = new Rectangle(0, 0, _size, _size);
             Size = new Size(_size, _size);
 
@@ -317,15 +322,20 @@ internal sealed class OverlayWindow : Form
             return;
 
         string? foregroundProcess = GetForegroundProcessName(out IntPtr hwnd);
-        bool metricsChanged = EnsureMetricsForTarget(hwnd);
+        bool isLockApp = string.Equals(foregroundProcess, "LockApp", StringComparison.OrdinalIgnoreCase);
+        bool isLogonUi = string.Equals(foregroundProcess, "LogonUI", StringComparison.OrdinalIgnoreCase);
+        int targetBaseIconSizeDip = isLockApp
+            ? BaseCurtainIconSizeDip
+            : (isLogonUi ? BaseHelloIconSizeDip : _baseIconSizeDip);
+        bool metricsChanged = EnsureMetricsForTarget(hwnd, targetBaseIconSizeDip);
         Point? targetLocation = null;
 
-        if (string.Equals(foregroundProcess, "LockApp", StringComparison.OrdinalIgnoreCase))
+        if (isLockApp)
         {
             ScheduleUiaProbe(hwnd, isLockApp: true);
             targetLocation = _uiaAnchorLocation ?? _lockCurtainLocation;
         }
-        else if (string.Equals(foregroundProcess, "LogonUI", StringComparison.OrdinalIgnoreCase))
+        else if (isLogonUi)
         {
             ScheduleUiaProbe(hwnd, isLockApp: false);
             targetLocation = _uiaAnchorLocation;
@@ -418,7 +428,7 @@ internal sealed class OverlayWindow : Form
                     windowsHelloFallback);
                 if (!IsDisposed && IsHandleCreated)
                 {
-                    BeginInvoke(() => ApplyUiaProbeResult(hwnd, screenBounds, dpi, anchorLocation));
+                    BeginInvoke(() => ApplyUiaProbeResult(hwnd, screenBounds, dpi, iconSize, anchorLocation));
                 }
             }
             catch
@@ -432,10 +442,10 @@ internal sealed class OverlayWindow : Form
         });
     }
 
-    private void ApplyUiaProbeResult(IntPtr probedHwnd, Rectangle probedBounds, uint probedDpi, Point? anchorLocation)
+    private void ApplyUiaProbeResult(IntPtr probedHwnd, Rectangle probedBounds, uint probedDpi, int probedSize, Point? anchorLocation)
     {
         if (IsDisposed || !IsHandleCreated || probedHwnd != _lastForegroundHwnd ||
-            probedBounds != _screenBounds || probedDpi != _currentDpi)
+            probedBounds != _screenBounds || probedDpi != _currentDpi || probedSize != _size)
             return;
 
         if (anchorLocation.HasValue)
