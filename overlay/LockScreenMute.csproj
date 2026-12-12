@@ -3,6 +3,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <TargetFramework>net11.0-windows</TargetFramework>
     <SatelliteResourceLanguages></SatelliteResourceLanguages>
     <ImplicitUsings>enable</ImplicitUsings>

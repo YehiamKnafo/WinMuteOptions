@@ -1,8 +1,8 @@
 /obj
 /bin
-/LockScreenMuteService
+LockScreenMuteService/
 LockScreenMuteController/
-/LockScreenMute
+LockScreenMute/
 [Bb]in/
 [Oo]bj/
 tracelog.ps1
@@ -10,3 +10,4 @@ iconCreation.cs
 ps.ps1
 WinMuteOptions.msi
 package.wixpdb
+package.msi

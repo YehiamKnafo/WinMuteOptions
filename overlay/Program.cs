@@ -7,43 +7,13 @@ using UIA = System.Windows.Automation;
 // The overlay is a display-only process managed by LockScreenMuteService.
 // The service spawns it when the screen locks and pushes live mute updates over IPC.
 
+Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 Application.EnableVisualStyles();
 Application.SetCompatibleTextRenderingDefault(false);
 
-int iconSize = 40;
-Rectangle screenBounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
-
-static Point CalculatePosition(Rectangle bounds, int iconSize, int offsetX, int offsetY)
-{
-    int posX = bounds.Left + ((bounds.Width - iconSize) / 2) - offsetX;
-    int posY = bounds.Top + (int)((bounds.Height * 0.48) + offsetY);
-    return new Point(posX, posY);
-}
-
-// Time & Widgets curtain (LockApp) vs. Windows Hello / credential screen (LogonUI)
-Point lockCurtainLocation = CalculatePosition(screenBounds, iconSize, offsetX: 860, offsetY: 514);
-Point windowsHelloLocation = CalculatePosition(screenBounds, iconSize, offsetX: 720, offsetY: 501);
-
 bool isMuted = args.Contains("--muted", StringComparer.OrdinalIgnoreCase);
 
-static GlyphBitmaps CreateGlyphBitmaps(string glyph, int size)
-{
-    Color hoverBg = Color.FromArgb(22, 255, 255, 255);
-    Color pressedBg = Color.FromArgb(14, 255, 255, 255);
-
-    // Bitmap.GetHbitmap(Color.FromArgb(0)) already premultiplies Format32bppArgb pixels;
-    // do not call PremultiplyAlpha beforehand or semi-transparent pixels get premultiplied twice and turn dark.
-    Bitmap normal = Helper.CreateFluentGlyphBitmap(glyph, size, Color.White, fontScale: 0.52f);
-    Bitmap hover = Helper.CreateFluentGlyphBitmap(glyph, size, Color.White, fontScale: 0.52f, hoverBg, cornerRadius: 6f);
-    Bitmap pressed = Helper.CreateFluentGlyphBitmap(glyph, size, Color.White, fontScale: 0.52f, pressedBg, cornerRadius: 6f);
-
-    return new GlyphBitmaps(normal, hover, pressed);
-}
-
-using var mutedBitmaps = CreateGlyphBitmaps("\uE74F", iconSize);
-using var unmutedBitmaps = CreateGlyphBitmaps("\uE767", iconSize);
-
-using var overlay = new OverlayWindow(iconSize, screenBounds, lockCurtainLocation, windowsHelloLocation, isMuted, mutedBitmaps, unmutedBitmaps);
+using var overlay = new OverlayWindow(isMuted);
 using var cts = new CancellationTokenSource();
 overlay.FormClosed += (_, _) => cts.Cancel();
 overlay.Load += (_, _) =>
@@ -87,9 +57,15 @@ internal sealed class OverlayWindow : Form
     private const byte AC_SRC_ALPHA = 0x01;
     private const int ULW_ALPHA = 0x00000002;
 
-    private readonly Rectangle _screenBounds;
-    private readonly Point _lockCurtainLocation;
-    private readonly Point _windowsHelloLocation;
+    private const int BaseIconSizeDip = 40;
+    private const float BaseCornerRadiusDip = 6f;
+    private const int BaseGapDip = 6;
+
+    private Rectangle _screenBounds;
+    private uint _currentDpi;
+    private int _size;
+    private Point _lockCurtainLocation;
+    private Point _windowsHelloLocation;
     private readonly System.Windows.Forms.Timer _screenTimer;
     private IntPtr _lastForegroundHwnd = new(-1);
     private uint _lastForegroundPid;
@@ -98,10 +74,8 @@ internal sealed class OverlayWindow : Form
     private int _uiaProbeRunning;
     private long _lastUiaProbeTick;
 
-    private readonly int _size;
-
-    private readonly GlyphBitmaps _mutedBitmaps;
-    private readonly GlyphBitmaps _unmutedBitmaps;
+    private GlyphBitmaps _mutedBitmaps;
+    private GlyphBitmaps _unmutedBitmaps;
     private bool _isMuted;
     private bool _isHovered;
     private bool _isPressed;
@@ -237,27 +211,98 @@ internal sealed class OverlayWindow : Form
 
         base.Dispose(disposing);
     }
-    public OverlayWindow(int size, Rectangle screenBounds, Point lockCurtainLocation, Point windowsHelloLocation, bool initialMuted, GlyphBitmaps mutedBitmaps, GlyphBitmaps unmutedBitmaps)
+    public OverlayWindow(bool initialMuted)
     {
-        _size = size;
-        _screenBounds = screenBounds;
-        _iconBounds = new Rectangle(0,0,size,size);
+        _screenBounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+        _currentDpi = NativeMethods.GetMonitorDpi(IntPtr.Zero);
+        _size = ScaleDip(BaseIconSizeDip, _currentDpi);
+        _iconBounds = new Rectangle(0, 0, _size, _size);
         _isMuted = initialMuted;
         _desiredMuted = initialMuted ? 1 : 0;
-        _mutedBitmaps = mutedBitmaps;
-        _unmutedBitmaps = unmutedBitmaps;
-        _lockCurtainLocation = lockCurtainLocation;
-        _windowsHelloLocation = windowsHelloLocation;
+
+        float cornerRadius = ScaleDip(BaseCornerRadiusDip, _currentDpi);
+        _mutedBitmaps = CreateGlyphBitmaps("\uE74F", _size, cornerRadius);
+        _unmutedBitmaps = CreateGlyphBitmaps("\uE767", _size, cornerRadius);
+        (_lockCurtainLocation, _windowsHelloLocation) = ComputeFallbackLocations(_screenBounds, _size, _currentDpi);
 
         _screenTimer = new System.Windows.Forms.Timer { Interval = 50 };
         _screenTimer.Tick += (_, _) => UpdateScreenPosition();
 
+        AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
-        Location = lockCurtainLocation;
-        Size = new Size(size, size);
+        Location = _lockCurtainLocation;
+        Size = new Size(_size, _size);
+    }
+
+    private static int ScaleDip(int dip, uint dpi) =>
+        Math.Max(1, (int)Math.Round(dip * (dpi / 96.0)));
+
+    private static float ScaleDip(float dip, uint dpi) =>
+        Math.Max(1f, dip * (dpi / 96f));
+
+    private static (Point lockCurtain, Point windowsHello) ComputeFallbackLocations(Rectangle bounds, int iconSize, uint dpi)
+    {
+        Point lockCurtain = CalculateBottomLeftFallback(bounds, iconSize, dpi, leftOffsetDip: 80, bottomMarginDip: 8);
+        Point windowsHello = CalculateBottomLeftFallback(bounds, iconSize, dpi, leftOffsetDip: 220, bottomMarginDip: 21);
+        return (lockCurtain, windowsHello);
+    }
+
+    private static Point CalculateBottomLeftFallback(Rectangle bounds, int iconSize, uint dpi, int leftOffsetDip, int bottomMarginDip)
+    {
+        int x = Math.Clamp(bounds.Left + ScaleDip(leftOffsetDip, dpi), bounds.Left, bounds.Right - iconSize);
+        int y = Math.Clamp(bounds.Bottom - iconSize - ScaleDip(bottomMarginDip, dpi), bounds.Top, bounds.Bottom - iconSize);
+        return new Point(x, y);
+    }
+
+    private static GlyphBitmaps CreateGlyphBitmaps(string glyph, int size, float cornerRadius)
+    {
+        Color hoverBg = Color.FromArgb(22, 255, 255, 255);
+        Color pressedBg = Color.FromArgb(14, 255, 255, 255);
+
+        // Bitmap.GetHbitmap(Color.FromArgb(0)) already premultiplies Format32bppArgb pixels;
+        // do not call PremultiplyAlpha beforehand or semi-transparent pixels get premultiplied twice and turn dark.
+        Bitmap normal = Helper.CreateFluentGlyphBitmap(glyph, size, Color.White, fontScale: 0.52f);
+        Bitmap hover = Helper.CreateFluentGlyphBitmap(glyph, size, Color.White, fontScale: 0.52f, hoverBg, cornerRadius: cornerRadius);
+        Bitmap pressed = Helper.CreateFluentGlyphBitmap(glyph, size, Color.White, fontScale: 0.52f, pressedBg, cornerRadius: cornerRadius);
+
+        return new GlyphBitmaps(normal, hover, pressed);
+    }
+
+    private bool EnsureMetricsForTarget(IntPtr hwnd)
+    {
+        Rectangle targetBounds = hwnd != IntPtr.Zero
+            ? Screen.FromHandle(hwnd).Bounds
+            : (Screen.PrimaryScreen?.Bounds ?? _screenBounds);
+        uint targetDpi = NativeMethods.GetMonitorDpi(hwnd != IntPtr.Zero ? hwnd : Handle);
+
+        if (targetBounds == _screenBounds && targetDpi == _currentDpi)
+            return false;
+
+        _screenBounds = targetBounds;
+        _uiaAnchorLocation = null;
+        _lastUiaProbeTick = 0;
+
+        if (targetDpi != _currentDpi)
+        {
+            _currentDpi = targetDpi;
+            _size = ScaleDip(BaseIconSizeDip, targetDpi);
+            _iconBounds = new Rectangle(0, 0, _size, _size);
+            Size = new Size(_size, _size);
+
+            float cornerRadius = ScaleDip(BaseCornerRadiusDip, targetDpi);
+            GlyphBitmaps oldMuted = _mutedBitmaps;
+            GlyphBitmaps oldUnmuted = _unmutedBitmaps;
+            _mutedBitmaps = CreateGlyphBitmaps("\uE74F", _size, cornerRadius);
+            _unmutedBitmaps = CreateGlyphBitmaps("\uE767", _size, cornerRadius);
+            oldMuted.Dispose();
+            oldUnmuted.Dispose();
+        }
+
+        (_lockCurtainLocation, _windowsHelloLocation) = ComputeFallbackLocations(_screenBounds, _size, _currentDpi);
+        return true;
     }
 
     public void StartScreenTracking()
@@ -272,6 +317,7 @@ internal sealed class OverlayWindow : Form
             return;
 
         string? foregroundProcess = GetForegroundProcessName(out IntPtr hwnd);
+        bool metricsChanged = EnsureMetricsForTarget(hwnd);
         Point? targetLocation = null;
 
         if (string.Equals(foregroundProcess, "LockApp", StringComparison.OrdinalIgnoreCase))
@@ -292,7 +338,7 @@ internal sealed class OverlayWindow : Form
             moved = true;
         }
 
-        if (forceRender || moved)
+        if (forceRender || moved || metricsChanged)
         {
             RenderIcon();
         }
@@ -352,7 +398,9 @@ internal sealed class OverlayWindow : Form
 
         _lastUiaProbeTick = now;
         Rectangle screenBounds = _screenBounds;
+        uint dpi = _currentDpi;
         int iconSize = _size;
+        double gap = ScaleDip(BaseGapDip, dpi);
         Point lockCurtainFallback = _lockCurtainLocation;
         Point windowsHelloFallback = _windowsHelloLocation;
 
@@ -364,12 +412,13 @@ internal sealed class OverlayWindow : Form
                     hwnd,
                     screenBounds,
                     iconSize,
+                    gap,
                     isLockApp,
                     lockCurtainFallback,
                     windowsHelloFallback);
                 if (!IsDisposed && IsHandleCreated)
                 {
-                    BeginInvoke(() => ApplyUiaProbeResult(hwnd, anchorLocation));
+                    BeginInvoke(() => ApplyUiaProbeResult(hwnd, screenBounds, dpi, anchorLocation));
                 }
             }
             catch
@@ -383,12 +432,11 @@ internal sealed class OverlayWindow : Form
         });
     }
 
-    private void ApplyUiaProbeResult(IntPtr probedHwnd, Point? anchorLocation)
+    private void ApplyUiaProbeResult(IntPtr probedHwnd, Rectangle probedBounds, uint probedDpi, Point? anchorLocation)
     {
-        if (IsDisposed || !IsHandleCreated || probedHwnd != _lastForegroundHwnd)
+        if (IsDisposed || !IsHandleCreated || probedHwnd != _lastForegroundHwnd ||
+            probedBounds != _screenBounds || probedDpi != _currentDpi)
             return;
-
- 
 
         if (anchorLocation.HasValue)
         {
@@ -405,6 +453,7 @@ internal sealed class OverlayWindow : Form
         IntPtr hwnd,
         Rectangle screenBounds,
         int iconSize,
+        double gap,
         bool isLockApp,
         Point lockCurtainFallback,
         Point windowsHelloFallback)
@@ -412,21 +461,6 @@ internal sealed class OverlayWindow : Form
         UIA.AutomationElement root = UIA.AutomationElement.FromHandle(hwnd);
         if (root is null)
             return null;
-
-        System.Windows.Rect rootRect;
-        try
-        {
-            rootRect = root.Current.BoundingRectangle;
-        }
-        catch
-        {
-            rootRect = new System.Windows.Rect(screenBounds.Left, screenBounds.Top, screenBounds.Width, screenBounds.Height);
-        }
-
-        double scaleX = !rootRect.IsEmpty && rootRect.Width > 0 ? screenBounds.Width / rootRect.Width : 1.0;
-        double scaleY = !rootRect.IsEmpty && rootRect.Height > 0 ? screenBounds.Height / rootRect.Height : 1.0;
-        double originX = !rootRect.IsEmpty ? rootRect.Left : screenBounds.Left;
-        double originY = !rootRect.IsEmpty ? rootRect.Top : screenBounds.Top;
 
         var walker = UIA.TreeWalker.ControlViewWalker;
         var queue = new Queue<(UIA.AutomationElement el, int depth)>();
@@ -438,7 +472,7 @@ internal sealed class OverlayWindow : Form
         bool hasHelloMarker = false;
         int visited = 0;
 
-        while (queue.Count > 0 && visited < 80)
+        while (queue.Count > 0 && visited < 150)
         {
             (UIA.AutomationElement current, int depth) = queue.Dequeue();
             visited++;
@@ -465,26 +499,25 @@ internal sealed class OverlayWindow : Form
                         }
 
                         System.Windows.Rect rect = info.BoundingRectangle;
-                        bool hasValidRect = !rect.IsEmpty && rect.Width > 0 && rect.Height > 0;
+                        bool hasValidRect = !rect.IsEmpty
+                            && double.IsFinite(rect.Left) && double.IsFinite(rect.Top)
+                            && double.IsFinite(rect.Width) && double.IsFinite(rect.Height)
+                            && rect.Width > 0 && rect.Height > 0
+                            && rect.Right > screenBounds.Left && rect.Left < screenBounds.Right
+                            && rect.Bottom > screenBounds.Top && rect.Top < screenBounds.Bottom;
                         if (hasValidRect)
                         {
-                            var mapped = new AnchorRect(
-                                screenBounds.Left + (rect.Left - originX) * scaleX,
-                                screenBounds.Top + (rect.Top - originY) * scaleY,
-                                rect.Width * scaleX,
-                                rect.Height * scaleY);
+                            var anchorRect = new AnchorRect(rect.Left, rect.Top, rect.Width, rect.Height);
 
                             if (autoId is "InputIndicatorButton" or "NetworkStatusButton" or "AccessibilityButton" or "PowerOptionsButton")
                             {
-                                helloButtons.Add(mapped);
+                                helloButtons.Add(anchorRect);
                             }
                             else if (autoId is "NetworkStatusIcon" or "NetworkIcon")
                             {
-                                curtainButtons.Add(mapped);
+                                curtainButtons.Add(anchorRect);
                             }
                         }
-
-                 
                     }
                 }
                 catch
@@ -493,7 +526,7 @@ internal sealed class OverlayWindow : Form
                 }
             }
 
-            if (depth >= 7)
+            if (depth >= 8)
                 continue;
 
             try
@@ -514,13 +547,13 @@ internal sealed class OverlayWindow : Form
         Point? anchorLocation = null;
         if (isLockApp)
         {
-            anchorLocation = PlaceNextToRow(curtainButtons, screenBounds, iconSize)
-                          ?? PlaceNextToRow(helloButtons, screenBounds, iconSize)
+            anchorLocation = PlaceNextToRow(curtainButtons, screenBounds, iconSize, gap)
+                          ?? PlaceNextToRow(helloButtons, screenBounds, iconSize, gap)
                           ?? lockCurtainFallback;
         }
         else if (helloButtons.Count > 0)
         {
-            anchorLocation = PlaceNextToRow(helloButtons, screenBounds, iconSize) ?? windowsHelloFallback;
+            anchorLocation = PlaceNextToRow(helloButtons, screenBounds, iconSize, gap) ?? windowsHelloFallback;
         }
         else if (hasHelloMarker)
         {
@@ -528,7 +561,7 @@ internal sealed class OverlayWindow : Form
         }
         else if (curtainButtons.Count > 0)
         {
-            anchorLocation = PlaceNextToRow(curtainButtons, screenBounds, iconSize) ?? lockCurtainFallback;
+            anchorLocation = PlaceNextToRow(curtainButtons, screenBounds, iconSize, gap) ?? lockCurtainFallback;
         }
         else if (hasCurtainMarker)
         {
@@ -538,12 +571,11 @@ internal sealed class OverlayWindow : Form
         return anchorLocation;
     }
 
-    private static Point? PlaceNextToRow(List<AnchorRect> anchors, Rectangle screenBounds, int iconSize)
+    private static Point? PlaceNextToRow(List<AnchorRect> anchors, Rectangle screenBounds, int iconSize, double gap)
     {
         if (anchors.Count == 0)
             return null;
 
-        const double gap = 6.0;
         double screenMidX = screenBounds.Left + screenBounds.Width / 2.0;
 
         double avgCenterX = anchors.Average(a => a.Left + a.Width / 2.0);
@@ -696,5 +728,33 @@ internal static partial class NativeMethods
     [LibraryImport("user32.dll")]
     internal static partial uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
+    private const uint MONITOR_DEFAULTTOPRIMARY = 1;
+    private const int MDT_EFFECTIVE_DPI = 0;
 
+    [LibraryImport("user32.dll")]
+    internal static partial IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    internal static partial IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    internal static partial uint GetDpiForSystem();
+
+    [LibraryImport("shcore.dll")]
+    internal static partial int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    internal static uint GetMonitorDpi(IntPtr hwnd)
+    {
+        IntPtr monitor = hwnd != IntPtr.Zero
+            ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
+            : MonitorFromPoint(new POINT { x = 0, y = 0 }, MONITOR_DEFAULTTOPRIMARY);
+
+        if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 && dpiX > 0)
+        {
+            return dpiX;
+        }
+
+        uint sysDpi = GetDpiForSystem();
+        return sysDpi > 0 ? sysDpi : 96;
+    }
 }
