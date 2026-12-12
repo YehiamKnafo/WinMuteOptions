@@ -8,5 +8,6 @@ LockScreenMute/
 tracelog.ps1
 iconCreation.cs
 ps.ps1
-package.wixpdb
 *.msi
+package.wixpdb
+
