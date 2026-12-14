@@ -9,6 +9,6 @@ tracelog.ps1
 iconCreation.cs
 ps.ps1
 *.msi
-package.wixpdb
+*.wixpdb
 AssetsForAgyToHelpMe/
 
