@@ -17,6 +17,8 @@ internal sealed class MuteIpcServer : IDisposable
     public Func<Task>? OnToggleMuteRequested { get; set; }
     public Func<bool, Task>? OnSetMuteOnLockRequested { get; set; }
     public Func<bool>? GetMuteOnLockState { get; set; }
+    public Func<bool, Task>? OnSetPauseMediaOnLockRequested { get; set; }
+    public Func<bool>? GetPauseMediaOnLockState { get; set; }
     public MuteIpcServer(
     string pipeName = "LockScreenMuteIpc",
      Func<Task>? onToggleMuteRequested = null,
@@ -76,7 +78,9 @@ internal sealed class MuteIpcServer : IDisposable
                         server, 
                         () => OnToggleMuteRequested is { } handler ? handler() : Task.CompletedTask,
                         enabled => OnSetMuteOnLockRequested is { } handler ? handler(enabled) : Task.CompletedTask,
-                        () => GetMuteOnLockState?.Invoke() ?? false);
+                        () => GetMuteOnLockState?.Invoke() ?? false,
+                        enabled => OnSetPauseMediaOnLockRequested is { } handler ? handler(enabled) : Task.CompletedTask,
+                        () => GetPauseMediaOnLockState?.Invoke() ?? false);
                     client.Enqueue(_currentMuted);
                     _clients.Add(client);
                 }
@@ -156,7 +160,9 @@ internal sealed class MuteIpcServer : IDisposable
         private readonly StreamReader _reader;
         private readonly Func<Task>? _onToggleMuteRequested;
         private readonly Func<bool, Task>? _onSetMuteOnLockRequested;
-        private readonly Func<bool>? _getMuteOnLockState; 
+        private readonly Func<bool>? _getMuteOnLockState;
+        private readonly Func<bool, Task>? _onSetPauseMediaOnLockRequested;
+        private readonly Func<bool>? _getPauseMediaOnLockState;
         private readonly Channel<bool> _channel;
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private bool _disposed;
@@ -165,12 +171,16 @@ internal sealed class MuteIpcServer : IDisposable
             NamedPipeServerStream pipe, 
             Func<Task>? onToggleMuteRequested,
             Func<bool, Task>? onSetMuteOnLockRequested,
-            Func<bool>? getMuteOnLockState)
+            Func<bool>? getMuteOnLockState,
+            Func<bool, Task>? onSetPauseMediaOnLockRequested,
+            Func<bool>? getPauseMediaOnLockState)
         {
             _pipe = pipe;
             _onToggleMuteRequested = onToggleMuteRequested;
             _onSetMuteOnLockRequested = onSetMuteOnLockRequested;
             _getMuteOnLockState = getMuteOnLockState;
+            _onSetPauseMediaOnLockRequested = onSetPauseMediaOnLockRequested;
+            _getPauseMediaOnLockState = getPauseMediaOnLockState;
             _writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true) { AutoFlush = true };
             _reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
             _channel = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
@@ -268,6 +278,22 @@ internal sealed class MuteIpcServer : IDisposable
                 {
                     bool currentMuteOnLock = _getMuteOnLockState?.Invoke() ?? false;
                     string response = currentMuteOnLock ? "MUTE_ON_LOCK:TRUE" : "MUTE_ON_LOCK:FALSE";
+                    await WriteLineLockedAsync(response, stoppingToken);
+                }
+                else if (string.Equals(trimmed, "SET_PAUSE_MEDIA_ON_LOCK:TRUE", StringComparison.OrdinalIgnoreCase)
+                    && _onSetPauseMediaOnLockRequested is not null)
+                {
+                    await _onSetPauseMediaOnLockRequested(true);
+                }
+                else if (string.Equals(trimmed, "SET_PAUSE_MEDIA_ON_LOCK:FALSE", StringComparison.OrdinalIgnoreCase)
+                    && _onSetPauseMediaOnLockRequested is not null)
+                {
+                    await _onSetPauseMediaOnLockRequested(false);
+                }
+                else if (string.Equals(trimmed, "GET_PAUSE_MEDIA_ON_LOCK", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool currentPauseMediaOnLock = _getPauseMediaOnLockState?.Invoke() ?? false;
+                    string response = currentPauseMediaOnLock ? "PAUSE_MEDIA_ON_LOCK:TRUE" : "PAUSE_MEDIA_ON_LOCK:FALSE";
                     await WriteLineLockedAsync(response, stoppingToken);
                 }
             }

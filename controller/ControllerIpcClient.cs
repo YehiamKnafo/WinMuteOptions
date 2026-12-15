@@ -142,7 +142,16 @@ internal static class ControllerIpcClient
             return false;
         }
     }
-    public static async Task<bool?> GetMuteOnLockAsync(CancellationToken cancellationToken = default)
+    public static Task<bool?> GetMuteOnLockAsync(CancellationToken cancellationToken = default) =>
+        GetBooleanSettingAsync("GET_MUTE_ON_LOCK", "MUTE_ON_LOCK:", cancellationToken);
+
+    public static Task<bool?> GetPauseMediaOnLockAsync(CancellationToken cancellationToken = default) =>
+        GetBooleanSettingAsync("GET_PAUSE_MEDIA_ON_LOCK", "PAUSE_MEDIA_ON_LOCK:", cancellationToken);
+
+    private static async Task<bool?> GetBooleanSettingAsync(
+        string queryCommand,
+        string responsePrefix,
+        CancellationToken cancellationToken = default)
     {
         try
         {
@@ -164,7 +173,7 @@ internal static class ControllerIpcClient
                 AutoFlush = true
             };
 
-            await writer.WriteLineAsync("GET_MUTE_ON_LOCK".AsMemory(), ct);
+            await writer.WriteLineAsync(queryCommand.AsMemory(), ct);
 
             while (true)
             {
@@ -173,10 +182,10 @@ internal static class ControllerIpcClient
                     return null;
 
                 string trimmed = response.Trim();
-                if (string.Equals(trimmed, "MUTE_ON_LOCK:TRUE", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(trimmed, $"{responsePrefix}TRUE", StringComparison.OrdinalIgnoreCase))
                     return true;
 
-                if (string.Equals(trimmed, "MUTE_ON_LOCK:FALSE", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(trimmed, $"{responsePrefix}FALSE", StringComparison.OrdinalIgnoreCase))
                     return false;
             }
         }
@@ -275,6 +284,16 @@ internal static class ControllerIpcClient
         CancellationToken cancellationToken = default)
     {
         string command = enabled ? "SET_MUTE_ON_LOCK:TRUE" : "SET_MUTE_ON_LOCK:FALSE";
+        return SendLineAsync(command, pipeName, connectTimeoutMs, cancellationToken);
+    }
+
+    public static Task<bool> SetPauseMediaOnLockAsync(
+        bool enabled,
+        string pipeName = DefaultPipeName,
+        int connectTimeoutMs = 500,
+        CancellationToken cancellationToken = default)
+    {
+        string command = enabled ? "SET_PAUSE_MEDIA_ON_LOCK:TRUE" : "SET_PAUSE_MEDIA_ON_LOCK:FALSE";
         return SendLineAsync(command, pipeName, connectTimeoutMs, cancellationToken);
     }
 

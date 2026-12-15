@@ -37,6 +37,11 @@ internal static class Program
                 RemoveDesktopShortcut();
                 return;
             }
+            if (args[0] == "--pause-media")
+            {
+                MediaPauseHelper.PauseAllActiveMedia();
+                return;
+            }
         }
 
         // In Main():
@@ -179,11 +184,12 @@ internal static class Program
         private readonly Button _startButton = new() { Text = "Start", Location = new Point(16, 46), Width = 95 };
         private readonly Button _stopButton = new() { Text = "Stop", Location = new Point(120, 46), Width = 95 };
         private readonly CheckBox _serviceAutoStartCheck = new() { Text = "Launch service on boot", AutoSize = true, Location = new Point(16, 82) };
-        private readonly CheckBox _muteOnLockCheck = new() { Text = "Mute on lock", AutoSize = true, Location = new Point(16, 114) };
-        private readonly CheckBox _controllerStartupCheck = new() { Text = "Start controller on boot", AutoSize = true, Location = new Point(16, 134) };
-        private readonly CheckBox _startMinimizedCheck = new() { Text = "Start minimized to tray", AutoSize = true, Location = new Point(16, 160) };
-        private readonly CheckBox _closeToTrayCheck = new() { Text = "Close to tray (uncheck = exit)", AutoSize = true, Location = new Point(16, 186) };
-        private readonly CheckBox _trayLeftClickMuteCheck = new() { Text = "Left-click tray icon to toggle mute", AutoSize = true, Location = new Point(16, 212) };
+        private readonly CheckBox _muteOnLockCheck = new() { Text = "Mute on lock", AutoSize = true, Location = new Point(16, 110) };
+        private readonly CheckBox _pauseMediaOnLockCheck = new() { Text = "Pause active media on lock", AutoSize = true, Location = new Point(16, 136) };
+        private readonly CheckBox _controllerStartupCheck = new() { Text = "Start controller on boot", AutoSize = true, Location = new Point(16, 162) };
+        private readonly CheckBox _startMinimizedCheck = new() { Text = "Start minimized to tray", AutoSize = true, Location = new Point(16, 188) };
+        private readonly CheckBox _closeToTrayCheck = new() { Text = "Close to tray (uncheck = exit)", AutoSize = true, Location = new Point(16, 214) };
+        private readonly CheckBox _trayLeftClickMuteCheck = new() { Text = "Left-click tray icon to toggle mute", AutoSize = true, Location = new Point(16, 240) };
 
         private readonly NotifyIcon _trayIcon;
         private readonly ContextMenuStrip _trayMenu;
@@ -200,7 +206,7 @@ internal static class Program
         {
             RefreshLocalPreferences();
             RefreshServiceState();
-            await RefreshMuteOnLockStateAsync();
+            await RefreshLockBehaviorStatesAsync();
         }
 
     private void RefreshLocalPreferences()
@@ -227,12 +233,12 @@ internal static class Program
         }
     }
 
-    private static bool ReadPersistedMuteOnLock()
+    private static bool ReadPersistedServiceFlag(string valueName)
     {
         try
         {
             using RegistryKey? key = Registry.LocalMachine.OpenSubKey(ServiceSettingsKeyPath, writable: false);
-            return Convert.ToInt32(key?.GetValue("MuteOnLock", 0)) == 1;
+            return Convert.ToInt32(key?.GetValue(valueName, 0)) == 1;
         }
         catch
         {
@@ -240,17 +246,31 @@ internal static class Program
         }
     }
 
-    private async Task RefreshMuteOnLockStateAsync()
+    private async Task RefreshLockBehaviorStatesAsync()
     {
         bool serviceRunning = _stopButton.Enabled && !_startButton.Enabled;
-        bool? ipcMuteOnLock = serviceRunning ? await ControllerIpcClient.GetMuteOnLockAsync() : null;
-        bool muteOnLock = ipcMuteOnLock ?? ReadPersistedMuteOnLock();
+        bool? ipcMuteOnLock = null;
+        bool? ipcPauseMediaOnLock = null;
+
+        if (serviceRunning)
+        {
+            Task<bool?> muteTask = ControllerIpcClient.GetMuteOnLockAsync();
+            Task<bool?> pauseTask = ControllerIpcClient.GetPauseMediaOnLockAsync();
+            await Task.WhenAll(muteTask, pauseTask);
+            ipcMuteOnLock = await muteTask;
+            ipcPauseMediaOnLock = await pauseTask;
+        }
+
+        bool muteOnLock = ipcMuteOnLock ?? ReadPersistedServiceFlag("MuteOnLock");
+        bool pauseMediaOnLock = ipcPauseMediaOnLock ?? ReadPersistedServiceFlag("PauseMediaOnLock");
 
         _updatingUi = true;
         try
         {
             _muteOnLockCheck.Enabled = serviceRunning;
             _muteOnLockCheck.Checked = muteOnLock;
+            _pauseMediaOnLockCheck.Enabled = serviceRunning;
+            _pauseMediaOnLockCheck.Checked = pauseMediaOnLock;
         }
         finally
         {
@@ -283,7 +303,7 @@ internal static class Program
                 executeOnlyOnce: false);
 
             Text = "LockScreenMute Controller";
-            ClientSize = new Size(275, 248);
+            ClientSize = new Size(275, 276);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -312,6 +332,7 @@ internal static class Program
                 _stopButton, 
                 _serviceAutoStartCheck, 
                 _muteOnLockCheck,
+                _pauseMediaOnLockCheck,
                 _controllerStartupCheck,
                 _startMinimizedCheck,
                 _closeToTrayCheck,
@@ -322,6 +343,7 @@ internal static class Program
             _stopButton.Click += async (_, _) => await RunServiceActionAsync(start: false);
             _serviceAutoStartCheck.CheckedChanged += OnServiceAutoStartChanged;
             _muteOnLockCheck.CheckedChanged += OnMuteOnLockChanged;
+            _pauseMediaOnLockCheck.CheckedChanged += OnPauseMediaOnLockChanged;
             _controllerStartupCheck.CheckedChanged += OnControllerStartupChanged;
             _startMinimizedCheck.CheckedChanged += OnPreferenceChanged;
             _closeToTrayCheck.CheckedChanged += OnPreferenceChanged;
@@ -406,7 +428,7 @@ internal static class Program
                         return;
 
                     RefreshServiceState();
-                    await RefreshMuteOnLockStateAsync();
+                    await RefreshLockBehaviorStatesAsync();
                 });
             }
             catch (ObjectDisposedException)
@@ -659,7 +681,7 @@ private async Task RunServiceActionAsync(bool start)
     finally
     {
         RefreshServiceState();
-        await RefreshMuteOnLockStateAsync();
+        await RefreshLockBehaviorStatesAsync();
     }
 }
 private async void OnServiceAutoStartChanged(object? sender, EventArgs e)
@@ -722,6 +744,15 @@ private async void OnServiceAutoStartChanged(object? sender, EventArgs e)
             bool muteOnLock = _muteOnLockCheck.Checked;
             await ControllerIpcClient.SetMuteOnLockAsync(muteOnLock);
             Debug.WriteLine($"[Controller] MuteOnLock toggled to: {muteOnLock}");
+        }
+
+        private async void OnPauseMediaOnLockChanged(object? sender, EventArgs e)
+        {
+            if (_updatingUi) return;
+
+            bool pauseMediaOnLock = _pauseMediaOnLockCheck.Checked;
+            await ControllerIpcClient.SetPauseMediaOnLockAsync(pauseMediaOnLock);
+            Debug.WriteLine($"[Controller] PauseMediaOnLock toggled to: {pauseMediaOnLock}");
         }
     }
 

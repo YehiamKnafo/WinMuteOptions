@@ -76,39 +76,215 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
         Path.Combine(AppContext.BaseDirectory, "..", "Overlay", "Overlay.exe"));
     private Process? _winlogonOverlay;
     private Process? _defaultOverlay;
+    private Process? _pauseMediaProcess;
+    private CancellationTokenSource? _pauseMediaCts;
+    private readonly object _pauseMediaLock = new();
     private uint? _activeOverlaySessionId;
     private readonly MuteIpcServer _ipcServer = new();
     private readonly object _audioLock = new();
     private MMDeviceEnumerator? _enumerator;
     private const string ServiceSettingsKeyPath = @"SOFTWARE\WinMuteOptionsService";
     private const string MuteOnLockValueName = "MuteOnLock";
-    private bool _muteOnLockEnabled = false;
+    private const string PauseMediaOnLockValueName = "PauseMediaOnLock";
+    private volatile bool _muteOnLockEnabled;
+    private volatile bool _pauseMediaOnLockEnabled;
 
-    private bool LoadMuteOnLockSetting()
+    private bool LoadBooleanSetting(string valueName)
     {
         try
         {
             using RegistryKey? key = Registry.LocalMachine.OpenSubKey(ServiceSettingsKeyPath, writable: false);
-            return Convert.ToInt32(key?.GetValue(MuteOnLockValueName, 0)) == 1;
+            return Convert.ToInt32(key?.GetValue(valueName, 0)) == 1;
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "unable to load MuteOnLock setting from registry");
+            logger.LogWarning(ex, "unable to load {Setting} setting from registry", valueName);
             return false;
         }
     }
 
-    private void SaveMuteOnLockSetting(bool enabled)
+    private void SaveBooleanSetting(string valueName, bool enabled)
     {
         try
         {
             using RegistryKey key = Registry.LocalMachine.CreateSubKey(ServiceSettingsKeyPath, writable: true);
-            key.SetValue(MuteOnLockValueName, enabled ? 1 : 0, RegistryValueKind.DWord);
+            key.SetValue(valueName, enabled ? 1 : 0, RegistryValueKind.DWord);
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "unable to persist MuteOnLock setting to registry");
+            logger.LogWarning(ex, "unable to persist {Setting} setting to registry", valueName);
         }
+    }
+
+    private static string? ResolveControllerExePath()
+    {
+        string[] candidates =
+        [
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "Controller", "WinMuteOptions.exe")),
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "controller", "LockScreenMuteController", "WinMuteOptions.exe")),
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "controller", "bin", "Release", "net11.0-windows", "WinMuteOptions.exe"))
+        ];
+
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
+    private void StopPauseMediaHelper()
+    {
+        CancellationTokenSource? cts;
+        Process? proc;
+        lock (_pauseMediaLock)
+        {
+            cts = _pauseMediaCts;
+            _pauseMediaCts = null;
+            proc = _pauseMediaProcess;
+            _pauseMediaProcess = null;
+        }
+
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
+
+        if (proc is not null)
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(200);
+                }
+            }
+            catch
+            {
+                // Ignore if already exited
+            }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+    }
+
+    private void PauseActiveMediaInSession(uint sessionId)
+    {
+        string? controllerExePath = ResolveControllerExePath();
+        if (controllerExePath is null)
+        {
+            logger.LogWarning("Controller executable not found for pausing media on lock");
+            return;
+        }
+
+        StopPauseMediaHelper();
+
+        var cts = new CancellationTokenSource();
+        CancellationToken token = cts.Token;
+        lock (_pauseMediaLock)
+        {
+            _pauseMediaCts = cts;
+        }
+
+        _ = Task.Run(() =>
+        {
+            if (token.IsCancellationRequested)
+                return;
+
+            IntPtr userToken = IntPtr.Zero;
+            IntPtr envBlock = IntPtr.Zero;
+
+            try
+            {
+                if (!NativeMethods.WTSQueryUserToken(sessionId, out userToken) || userToken == IntPtr.Zero)
+                {
+                    logger.LogWarning("WTSQueryUserToken failed when pausing media: {Err}", Marshal.GetLastWin32Error());
+                    return;
+                }
+
+                if (token.IsCancellationRequested)
+                    return;
+
+                NativeMethods.CreateEnvironmentBlock(out envBlock, userToken, false);
+
+                var si = new NativeMethods.STARTUPINFO
+                {
+                    cb = Marshal.SizeOf<NativeMethods.STARTUPINFO>(),
+                    lpDesktop = @"winsta0\Default"
+                };
+
+                string workingDir = Path.GetDirectoryName(controllerExePath) ?? AppContext.BaseDirectory;
+                uint flags = NativeMethods.CREATE_UNICODE_ENVIRONMENT | NativeMethods.CREATE_NO_WINDOW;
+                string commandLine = $"\"{controllerExePath}\" --pause-media";
+
+                if (!NativeMethods.CreateProcessAsUser(
+                        userToken,
+                        controllerExePath,
+                        commandLine,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        false,
+                        flags,
+                        envBlock,
+                        workingDir,
+                        ref si,
+                        out var pi))
+                {
+                    logger.LogWarning("CreateProcessAsUser(--pause-media) failed: {Err}", Marshal.GetLastWin32Error());
+                    return;
+                }
+
+                if (pi.hThread != IntPtr.Zero) NativeMethods.CloseHandle(pi.hThread);
+                if (pi.hProcess != IntPtr.Zero)
+                {
+                    Process? spawned = null;
+                    try
+                    {
+                        spawned = Process.GetProcessById((int)pi.dwProcessId);
+                    }
+                    catch
+                    {
+                        // Process may have exited quickly
+                    }
+                    NativeMethods.CloseHandle(pi.hProcess);
+
+                    if (spawned is not null)
+                    {
+                        bool keepTracked = false;
+                        lock (_pauseMediaLock)
+                        {
+                            if (ReferenceEquals(_pauseMediaCts, cts) && !token.IsCancellationRequested)
+                            {
+                                _pauseMediaProcess = spawned;
+                                keepTracked = true;
+                            }
+                        }
+
+                        if (!keepTracked)
+                        {
+                            try
+                            {
+                                if (!spawned.HasExited)
+                                    spawned.Kill(entireProcessTree: true);
+                            }
+                            catch
+                            {
+                            }
+                            spawned.Dispose();
+                        }
+                    }
+                }
+                logger.LogInformation("Triggered pause active media in session {SessionId}, PID {Pid}", sessionId, pi.dwProcessId);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "unable to pause active media on lock");
+            }
+            finally
+            {
+                if (envBlock != IntPtr.Zero) NativeMethods.DestroyEnvironmentBlock(envBlock);
+                if (userToken != IntPtr.Zero) NativeMethods.CloseHandle(userToken);
+            }
+        });
     }
     private Task ToggleDefaultEndpointMuteAsync()
     
@@ -217,15 +393,23 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _enumerator = new MMDeviceEnumerator();
-        _muteOnLockEnabled = LoadMuteOnLockSetting();
+        _muteOnLockEnabled = LoadBooleanSetting(MuteOnLockValueName);
+        _pauseMediaOnLockEnabled = LoadBooleanSetting(PauseMediaOnLockValueName);
         _ipcServer.OnToggleMuteRequested = ToggleDefaultEndpointMuteAsync;
         _ipcServer.OnSetMuteOnLockRequested = enabled =>
         {
             _muteOnLockEnabled = enabled;
-            SaveMuteOnLockSetting(enabled);
+            SaveBooleanSetting(MuteOnLockValueName, enabled);
             return Task.CompletedTask;
         };
         _ipcServer.GetMuteOnLockState = () => _muteOnLockEnabled;
+        _ipcServer.OnSetPauseMediaOnLockRequested = enabled =>
+        {
+            _pauseMediaOnLockEnabled = enabled;
+            SaveBooleanSetting(PauseMediaOnLockValueName, enabled);
+            return Task.CompletedTask;
+        };
+        _ipcServer.GetPauseMediaOnLockState = () => _pauseMediaOnLockEnabled;
 
         try
         {
@@ -294,6 +478,11 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
                             
                             logger.LogWarning(ex, "unable to mute default audio endpoint on lock");                        
                         }
+
+                        if (_pauseMediaOnLockEnabled && HasLoggedInUser(activeSessionId))
+                        {
+                            PauseActiveMediaInSession(activeSessionId);
+                        }
                     }
                     if (_activeOverlaySessionId.HasValue && _activeOverlaySessionId.Value != activeSessionId)
                     {
@@ -307,6 +496,7 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
                 }
                 else
                 {
+                    StopPauseMediaHelper();
                     StopOverlay(ref _winlogonOverlay);
                     StopOverlay(ref _defaultOverlay);
                     _activeOverlaySessionId = null;
@@ -317,6 +507,7 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
         }
         finally
         {
+            StopPauseMediaHelper();
             StopOverlay(ref _defaultOverlay);
             StopOverlay(ref _winlogonOverlay);
             _enumerator?.Dispose();
