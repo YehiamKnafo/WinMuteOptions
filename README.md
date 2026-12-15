@@ -1,7 +1,7 @@
 # WinMuteOptions
 
 <img src="Assets/winmuteoptions-readme.png" alt="options" width="200"/>
-
+*Mute on lock and Pause active media on lock options will be available once the service starts.*
 - *Launch service on boot*: Shows the mute button on lock screen and on next reboots.  
 - *Mute on lock*: Decide if to mute immediately when Win + L.
 - *Pause active media on lock(new)*: Check for any media playing and pausing it when transitioning to lock screen.
