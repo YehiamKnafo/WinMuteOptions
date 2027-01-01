@@ -86,20 +86,23 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
     private const string ServiceSettingsKeyPath = @"SOFTWARE\WinMuteOptionsService";
     private const string MuteOnLockValueName = "MuteOnLock";
     private const string PauseMediaOnLockValueName = "PauseMediaOnLock";
+    private const string LockScreenClickTogglesMuteValueName = "LockScreenClickTogglesMute";
     private volatile bool _muteOnLockEnabled;
     private volatile bool _pauseMediaOnLockEnabled;
+    private volatile bool _lockScreenClickTogglesMuteEnabled = true;
 
-    private bool LoadBooleanSetting(string valueName)
+    private bool LoadBooleanSetting(string valueName, bool defaultValue = false)
     {
         try
         {
             using RegistryKey? key = Registry.LocalMachine.OpenSubKey(ServiceSettingsKeyPath, writable: false);
-            return Convert.ToInt32(key?.GetValue(valueName, 0)) == 1;
+            object? rawValue = key?.GetValue(valueName);
+            return rawValue is null ? defaultValue : Convert.ToInt32(rawValue) == 1;
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "unable to load {Setting} setting from registry", valueName);
-            return false;
+            return defaultValue;
         }
     }
 
@@ -395,6 +398,7 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
         _enumerator = new MMDeviceEnumerator();
         _muteOnLockEnabled = LoadBooleanSetting(MuteOnLockValueName);
         _pauseMediaOnLockEnabled = LoadBooleanSetting(PauseMediaOnLockValueName);
+        _lockScreenClickTogglesMuteEnabled = LoadBooleanSetting(LockScreenClickTogglesMuteValueName, defaultValue: true);
         _ipcServer.OnToggleMuteRequested = ToggleDefaultEndpointMuteAsync;
         _ipcServer.OnSetMuteOnLockRequested = enabled =>
         {
@@ -410,6 +414,14 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
             return Task.CompletedTask;
         };
         _ipcServer.GetPauseMediaOnLockState = () => _pauseMediaOnLockEnabled;
+        _ipcServer.OnSetLockClickToggleRequested = enabled =>
+        {
+            _lockScreenClickTogglesMuteEnabled = enabled;
+            SaveBooleanSetting(LockScreenClickTogglesMuteValueName, enabled);
+            _ipcServer.BroadcastLockClickToggle(enabled);
+            return Task.CompletedTask;
+        };
+        _ipcServer.GetLockClickToggleState = () => _lockScreenClickTogglesMuteEnabled;
 
         try
         {
@@ -621,7 +633,8 @@ public sealed partial class Worker(ILogger<Worker> logger, SessionLockTracker se
             uint flags = NativeMethods.CREATE_UNICODE_ENVIRONMENT
                        | NativeMethods.CREATE_NO_WINDOW;
             string flag = isMuted ? "--muted" : "--unmuted";
-            string commandLine = $"\"{_overlayExePath}\" {flag} {desktopState}";
+            string clickFlag = _lockScreenClickTogglesMuteEnabled ? "--clickable" : "--non-clickable";
+            string commandLine = $"\"{_overlayExePath}\" {flag} {desktopState} {clickFlag}";
             bool created = NativeMethods.CreateProcessAsUser(
                 primaryToken,
                 _overlayExePath,

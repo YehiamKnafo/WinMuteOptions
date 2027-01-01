@@ -148,6 +148,9 @@ internal static class ControllerIpcClient
     public static Task<bool?> GetPauseMediaOnLockAsync(CancellationToken cancellationToken = default) =>
         GetBooleanSettingAsync("GET_PAUSE_MEDIA_ON_LOCK", "PAUSE_MEDIA_ON_LOCK:", cancellationToken);
 
+    public static Task<bool?> GetLockScreenClickTogglesMuteAsync(CancellationToken cancellationToken = default) =>
+        GetBooleanSettingAsync("GET_LOCK_CLICK_TOGGLE", "LOCK_CLICK_TOGGLE:", cancellationToken);
+
     private static async Task<bool?> GetBooleanSettingAsync(
         string queryCommand,
         string responsePrefix,
@@ -294,6 +297,16 @@ internal static class ControllerIpcClient
         CancellationToken cancellationToken = default)
     {
         string command = enabled ? "SET_PAUSE_MEDIA_ON_LOCK:TRUE" : "SET_PAUSE_MEDIA_ON_LOCK:FALSE";
+        return SendLineAsync(command, pipeName, connectTimeoutMs, cancellationToken);
+    }
+
+    public static Task<bool> SetLockScreenClickTogglesMuteAsync(
+        bool enabled,
+        string pipeName = DefaultPipeName,
+        int connectTimeoutMs = 500,
+        CancellationToken cancellationToken = default)
+    {
+        string command = enabled ? "SET_LOCK_CLICK_TOGGLE:TRUE" : "SET_LOCK_CLICK_TOGGLE:FALSE";
         return SendLineAsync(command, pipeName, connectTimeoutMs, cancellationToken);
     }
 

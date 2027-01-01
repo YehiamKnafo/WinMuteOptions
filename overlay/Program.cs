@@ -12,8 +12,9 @@ Application.EnableVisualStyles();
 Application.SetCompatibleTextRenderingDefault(false);
 
 bool isMuted = args.Contains("--muted", StringComparer.OrdinalIgnoreCase);
+bool isClickToToggleEnabled = !args.Contains("--non-clickable", StringComparer.OrdinalIgnoreCase);
 
-using var overlay = new OverlayWindow(isMuted);
+using var overlay = new OverlayWindow(isMuted, isClickToToggleEnabled);
 using var cts = new CancellationTokenSource();
 overlay.FormClosed += (_, _) => cts.Cancel();
 overlay.Load += (_, _) =>
@@ -49,9 +50,11 @@ internal sealed class GlyphBitmaps(Bitmap normal, Bitmap hover, Bitmap pressed) 
 internal sealed class OverlayWindow : Form
 {
     private const int WS_EX_LAYERED = 0x00080000;
+    private const int WS_EX_TRANSPARENT = 0x00000020;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int WS_EX_NOACTIVATE = 0x08000000;
     private const int WS_EX_TOPMOST = 0x00000008;
+    private const int GWL_EXSTYLE = -20;
 
     private const byte AC_SRC_OVER = 0x00;
     private const byte AC_SRC_ALPHA = 0x01;
@@ -77,15 +80,20 @@ internal sealed class OverlayWindow : Form
     private GlyphBitmaps _mutedBitmaps;
     private GlyphBitmaps _unmutedBitmaps;
     private bool _isMuted;
+    private bool _clickToToggleEnabled;
     private bool _isHovered;
     private bool _isPressed;
     private int _desiredMuted;
+    private int _desiredClickToToggle;
     private int _updateQueued;
     private Rectangle _iconBounds;
 
     protected override void OnMouseEnter(EventArgs e)
     {
         base.OnMouseEnter(e);
+        if (!_clickToToggleEnabled)
+            return;
+
         if (!_isHovered)
         {
             _isHovered = true;
@@ -108,7 +116,7 @@ internal sealed class OverlayWindow : Form
     {
         base.OnMouseDown(e);
 
-        if (e.Button != MouseButtons.Left || !_iconBounds.Contains(e.Location))
+        if (!_clickToToggleEnabled || e.Button != MouseButtons.Left || !_iconBounds.Contains(e.Location))
         {
             return;
         }
@@ -124,7 +132,7 @@ internal sealed class OverlayWindow : Form
     {
         base.OnMouseUp(e);
 
-        if (e.Button != MouseButtons.Left)
+        if (!_clickToToggleEnabled || e.Button != MouseButtons.Left)
         {
             return;
         }
@@ -154,11 +162,23 @@ internal sealed class OverlayWindow : Form
     public void SyncInitialMuteState()
     {
         _isMuted = Volatile.Read(ref _desiredMuted) == 1;
+        _clickToToggleEnabled = Volatile.Read(ref _desiredClickToToggle) == 1;
+        UpdateClickThroughStyle();
     }
 
     public void SetMuted(bool isMuted)
     {
         Volatile.Write(ref _desiredMuted, isMuted ? 1 : 0);
+
+        if (IsDisposed || !IsHandleCreated)
+            return;
+
+        ScheduleApply();
+    }
+
+    public void SetClickToToggleEnabled(bool enabled)
+    {
+        Volatile.Write(ref _desiredClickToToggle, enabled ? 1 : 0);
 
         if (IsDisposed || !IsHandleCreated)
             return;
@@ -173,7 +193,7 @@ internal sealed class OverlayWindow : Form
 
         try
         {
-            BeginInvoke(ApplyPendingMuteState);
+            BeginInvoke(ApplyPendingState);
         }
         catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
         {
@@ -181,23 +201,75 @@ internal sealed class OverlayWindow : Form
         }
     }
 
-    private void ApplyPendingMuteState()
+    private void ApplyPendingState()
     {
         Interlocked.Exchange(ref _updateQueued, 0);
         if (IsDisposed || !IsHandleCreated)
             return;
 
+        bool needsRender = false;
         bool targetMuted = Volatile.Read(ref _desiredMuted) == 1;
         if (_isMuted != targetMuted)
         {
             _isMuted = targetMuted;
+            needsRender = true;
+        }
+
+        bool targetClickToToggle = Volatile.Read(ref _desiredClickToToggle) == 1;
+        if (_clickToToggleEnabled != targetClickToToggle)
+        {
+            _clickToToggleEnabled = targetClickToToggle;
+            if (!_clickToToggleEnabled)
+            {
+                if (_isHovered || _isPressed)
+                {
+                    _isHovered = false;
+                    _isPressed = false;
+                    needsRender = true;
+                }
+                if (Capture)
+                {
+                    Capture = false;
+                }
+            }
+            UpdateClickThroughStyle();
+        }
+
+        if (needsRender)
+        {
             RenderIcon();
         }
 
         // Re-check in case another IPC update arrived right before _updateQueued was cleared
-        if ((Volatile.Read(ref _desiredMuted) == 1) != _isMuted)
+        if ((Volatile.Read(ref _desiredMuted) == 1) != _isMuted ||
+            (Volatile.Read(ref _desiredClickToToggle) == 1) != _clickToToggleEnabled)
         {
             ScheduleApply();
+        }
+    }
+
+    private void UpdateClickThroughStyle()
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+
+        nint exStyle = NativeMethods.GetWindowLongPtr(Handle, GWL_EXSTYLE);
+        nint newStyle = _clickToToggleEnabled
+            ? exStyle & ~WS_EX_TRANSPARENT
+            : exStyle | WS_EX_TRANSPARENT;
+
+        if (newStyle != exStyle)
+        {
+            NativeMethods.SetWindowLongPtr(Handle, GWL_EXSTYLE, newStyle);
+            NativeMethods.SetWindowPos(
+                Handle,
+                IntPtr.Zero,
+                0,
+                0,
+                0,
+                0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER |
+                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_FRAMECHANGED);
         }
     }
     protected override void Dispose(bool disposing)
@@ -211,7 +283,7 @@ internal sealed class OverlayWindow : Form
 
         base.Dispose(disposing);
     }
-    public OverlayWindow(bool initialMuted)
+    public OverlayWindow(bool initialMuted, bool initialClickToToggleEnabled)
     {
         _screenBounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
         _currentDpi = NativeMethods.GetMonitorDpi(IntPtr.Zero);
@@ -219,6 +291,8 @@ internal sealed class OverlayWindow : Form
         _iconBounds = new Rectangle(0, 0, _size, _size);
         _isMuted = initialMuted;
         _desiredMuted = initialMuted ? 1 : 0;
+        _clickToToggleEnabled = initialClickToToggleEnabled;
+        _desiredClickToToggle = initialClickToToggleEnabled ? 1 : 0;
 
         float cornerRadius = ScaleDip(BaseCornerRadiusDip, _currentDpi);
         _mutedBitmaps = CreateGlyphBitmaps("\uE74F", _size, cornerRadius);
@@ -609,6 +683,10 @@ internal sealed class OverlayWindow : Form
         {
             CreateParams cp = base.CreateParams;
             cp.ExStyle |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            if (!_clickToToggleEnabled)
+            {
+                cp.ExStyle |= WS_EX_TRANSPARENT;
+            }
             return cp;
         }
     }
@@ -619,7 +697,7 @@ internal sealed class OverlayWindow : Form
     {
         if (!IsHandleCreated || IsDisposed) return;
         GlyphBitmaps activeSet = _isMuted ? _mutedBitmaps : _unmutedBitmaps;
-        Bitmap activeBitmap = activeSet.Select(_isHovered, _isPressed);
+        Bitmap activeBitmap = activeSet.Select(_clickToToggleEnabled && _isHovered, _clickToToggleEnabled && _isPressed);
 
         IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
         IntPtr memDc = NativeMethods.CreateCompatibleDC(screenDc);
@@ -727,6 +805,41 @@ internal static partial class NativeMethods
 
     [LibraryImport("user32.dll")]
     internal static partial uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    internal const uint SWP_NOSIZE = 0x0001;
+    internal const uint SWP_NOMOVE = 0x0002;
+    internal const uint SWP_NOZORDER = 0x0004;
+    internal const uint SWP_NOACTIVATE = 0x0010;
+    internal const uint SWP_FRAMECHANGED = 0x0020;
+
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    internal static partial nint GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
+    internal static partial int GetWindowLong32(IntPtr hWnd, int nIndex);
+
+    [LibraryImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    internal static partial nint SetWindowLongPtr64(IntPtr hWnd, int nIndex, nint dwNewLong);
+
+    [LibraryImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+    internal static partial int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
+
+    internal static nint GetWindowLongPtr(IntPtr hWnd, int nIndex) =>
+        IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, nIndex) : GetWindowLong32(hWnd, nIndex);
+
+    internal static nint SetWindowLongPtr(IntPtr hWnd, int nIndex, nint dwNewLong) =>
+        IntPtr.Size == 8 ? SetWindowLongPtr64(hWnd, nIndex, dwNewLong) : SetWindowLong32(hWnd, nIndex, (int)dwNewLong);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetWindowPos(
+        IntPtr hWnd,
+        IntPtr hWndInsertAfter,
+        int X,
+        int Y,
+        int cx,
+        int cy,
+        uint uFlags);
 
     private const uint MONITOR_DEFAULTTOPRIMARY = 1;
     private const int MDT_EFFECTIVE_DPI = 0;

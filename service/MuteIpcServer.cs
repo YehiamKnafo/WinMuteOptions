@@ -19,6 +19,8 @@ internal sealed class MuteIpcServer : IDisposable
     public Func<bool>? GetMuteOnLockState { get; set; }
     public Func<bool, Task>? OnSetPauseMediaOnLockRequested { get; set; }
     public Func<bool>? GetPauseMediaOnLockState { get; set; }
+    public Func<bool, Task>? OnSetLockClickToggleRequested { get; set; }
+    public Func<bool>? GetLockClickToggleState { get; set; }
     public MuteIpcServer(
     string pipeName = "LockScreenMuteIpc",
      Func<Task>? onToggleMuteRequested = null,
@@ -80,7 +82,9 @@ internal sealed class MuteIpcServer : IDisposable
                         enabled => OnSetMuteOnLockRequested is { } handler ? handler(enabled) : Task.CompletedTask,
                         () => GetMuteOnLockState?.Invoke() ?? false,
                         enabled => OnSetPauseMediaOnLockRequested is { } handler ? handler(enabled) : Task.CompletedTask,
-                        () => GetPauseMediaOnLockState?.Invoke() ?? false);
+                        () => GetPauseMediaOnLockState?.Invoke() ?? false,
+                        enabled => OnSetLockClickToggleRequested is { } handler ? handler(enabled) : Task.CompletedTask,
+                        () => GetLockClickToggleState?.Invoke() ?? true);
                     client.Enqueue(_currentMuted);
                     _clients.Add(client);
                 }
@@ -110,6 +114,20 @@ internal sealed class MuteIpcServer : IDisposable
             foreach (var client in _clients)
             {
                 client.Enqueue(isMuted);
+            }
+        }
+    }
+
+    public void BroadcastLockClickToggle(bool enabled)
+    {
+        lock (_clientsLock)
+        {
+            if (_disposed)
+                return;
+
+            foreach (var client in _clients)
+            {
+                client.EnqueueLockClickToggle(enabled);
             }
         }
     }
@@ -163,7 +181,10 @@ internal sealed class MuteIpcServer : IDisposable
         private readonly Func<bool>? _getMuteOnLockState;
         private readonly Func<bool, Task>? _onSetPauseMediaOnLockRequested;
         private readonly Func<bool>? _getPauseMediaOnLockState;
+        private readonly Func<bool, Task>? _onSetLockClickToggleRequested;
+        private readonly Func<bool>? _getLockClickToggleState;
         private readonly Channel<bool> _channel;
+        private readonly Channel<bool> _lockClickToggleChannel;
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private bool _disposed;
 
@@ -173,7 +194,9 @@ internal sealed class MuteIpcServer : IDisposable
             Func<bool, Task>? onSetMuteOnLockRequested,
             Func<bool>? getMuteOnLockState,
             Func<bool, Task>? onSetPauseMediaOnLockRequested,
-            Func<bool>? getPauseMediaOnLockState)
+            Func<bool>? getPauseMediaOnLockState,
+            Func<bool, Task>? onSetLockClickToggleRequested,
+            Func<bool>? getLockClickToggleState)
         {
             _pipe = pipe;
             _onToggleMuteRequested = onToggleMuteRequested;
@@ -181,9 +204,17 @@ internal sealed class MuteIpcServer : IDisposable
             _getMuteOnLockState = getMuteOnLockState;
             _onSetPauseMediaOnLockRequested = onSetPauseMediaOnLockRequested;
             _getPauseMediaOnLockState = getPauseMediaOnLockState;
+            _onSetLockClickToggleRequested = onSetLockClickToggleRequested;
+            _getLockClickToggleState = getLockClickToggleState;
             _writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true) { AutoFlush = true };
             _reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
             _channel = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false
+            });
+            _lockClickToggleChannel = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
             {
                 FullMode = BoundedChannelFullMode.DropOldest,
                 SingleReader = true,
@@ -194,6 +225,11 @@ internal sealed class MuteIpcServer : IDisposable
         public void Enqueue(bool isMuted)
         {
             _channel.Writer.TryWrite(isMuted);
+        }
+
+        public void EnqueueLockClickToggle(bool enabled)
+        {
+            _lockClickToggleChannel.Writer.TryWrite(enabled);
         }
 
         public async Task RunAsync(CancellationToken stoppingToken)
@@ -240,13 +276,26 @@ internal sealed class MuteIpcServer : IDisposable
 
         private async Task RunWriterAsync(CancellationToken stoppingToken)
         {
-            await foreach (bool isMuted in _channel.Reader.ReadAllAsync(stoppingToken))
+            Task mutePump = PumpChannelAsync(_channel.Reader, isMuted => isMuted ? "MUTED" : "UNMUTED", stoppingToken);
+            Task lockClickPump = PumpChannelAsync(
+                _lockClickToggleChannel.Reader,
+                enabled => enabled ? "LOCK_CLICK_TOGGLE:TRUE" : "LOCK_CLICK_TOGGLE:FALSE",
+                stoppingToken);
+
+            await Task.WhenAll(mutePump, lockClickPump);
+        }
+
+        private async Task PumpChannelAsync(
+            ChannelReader<bool> reader,
+            Func<bool, string> formatMessage,
+            CancellationToken stoppingToken)
+        {
+            await foreach (bool value in reader.ReadAllAsync(stoppingToken))
             {
                 if (!_pipe.IsConnected)
                     break;
 
-                string message = isMuted ? "MUTED" : "UNMUTED";
-                await WriteLineLockedAsync(message, stoppingToken);
+                await WriteLineLockedAsync(formatMessage(value), stoppingToken);
             }
         }
 
@@ -296,6 +345,22 @@ internal sealed class MuteIpcServer : IDisposable
                     string response = currentPauseMediaOnLock ? "PAUSE_MEDIA_ON_LOCK:TRUE" : "PAUSE_MEDIA_ON_LOCK:FALSE";
                     await WriteLineLockedAsync(response, stoppingToken);
                 }
+                else if (string.Equals(trimmed, "SET_LOCK_CLICK_TOGGLE:TRUE", StringComparison.OrdinalIgnoreCase)
+                    && _onSetLockClickToggleRequested is not null)
+                {
+                    await _onSetLockClickToggleRequested(true);
+                }
+                else if (string.Equals(trimmed, "SET_LOCK_CLICK_TOGGLE:FALSE", StringComparison.OrdinalIgnoreCase)
+                    && _onSetLockClickToggleRequested is not null)
+                {
+                    await _onSetLockClickToggleRequested(false);
+                }
+                else if (string.Equals(trimmed, "GET_LOCK_CLICK_TOGGLE", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool currentLockClickToggle = _getLockClickToggleState?.Invoke() ?? true;
+                    string response = currentLockClickToggle ? "LOCK_CLICK_TOGGLE:TRUE" : "LOCK_CLICK_TOGGLE:FALSE";
+                    await WriteLineLockedAsync(response, stoppingToken);
+                }
             }
         }
 
@@ -306,6 +371,7 @@ internal sealed class MuteIpcServer : IDisposable
 
             _disposed = true;
             _channel.Writer.TryComplete();
+            _lockClickToggleChannel.Writer.TryComplete();
             _reader.Dispose();
             _writer.Dispose();
             _pipe.Dispose();

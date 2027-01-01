@@ -23,7 +23,7 @@
   <Package
     Name="WinMuteOptions"
     Manufacturer="Yehiam Knafo"
-    Version="1.0.0.0"
+    Version="1.0.4"
     UpgradeCode="A9C47AED-BF22-4959-B9ED-CA64BAF46600"
     Scope="perMachine">
 

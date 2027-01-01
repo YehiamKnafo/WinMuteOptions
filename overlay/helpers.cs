@@ -116,6 +116,7 @@ internal static class Helper
                 try
                 {
                     _activeWriter = writer;
+                    await writer.WriteLineAsync("GET_LOCK_CLICK_TOGGLE".AsMemory(), token);
                 }
                 finally
                 {
@@ -135,6 +136,10 @@ internal static class Helper
                             overlay.SetMuted(true);
                         else if (string.Equals(trimmed, "UNMUTED", StringComparison.OrdinalIgnoreCase))
                             overlay.SetMuted(false);
+                        else if (string.Equals(trimmed, "LOCK_CLICK_TOGGLE:TRUE", StringComparison.OrdinalIgnoreCase))
+                            overlay.SetClickToToggleEnabled(true);
+                        else if (string.Equals(trimmed, "LOCK_CLICK_TOGGLE:FALSE", StringComparison.OrdinalIgnoreCase))
+                            overlay.SetClickToToggleEnabled(false);
                     }
                 }
                 finally
