@@ -6,7 +6,8 @@
  
 - *Launch service on boot*: Shows the mute button on lock screen and on next reboots.  
 - *Mute on lock*: Decide if to mute immediately when Win + L.
-- *Pause active media on lock(new)*: Check for any media playing and pausing it when transitioning to lock screen.
+- *Pause active media on lock*: Check for any media playing and pausing it when transitioning to lock screen.
+- *Left -click lock screen icon to toggle mute(new)*: Lockscreen mute icon will not be clickable but still will indicate status.
 - *Start controller on boot*: Options window on startup (Check picture above).
 - *Start Minimized to tray*: On start up
 the speaker tray icon will pop on the tray and wont interrupt in a window form until you reopen from tray.
