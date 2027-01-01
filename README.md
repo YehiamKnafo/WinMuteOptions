@@ -1,6 +1,6 @@
 # WinMuteOptions
 
-<img src="Assets/winmuteoptions-readme.png" alt="options" width="200"/>  
+<img src="Assets/winmuteoptions.png" alt="options" width="200"/>  
 
 *Mute on lock and Pause active media on lock options will be available once the service starts.* 
  
